@@ -578,7 +578,10 @@ function createWindow() {
 
   win.setAlwaysOnTop(config.alwaysOnTop, 'screen-saver')
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'))
-  win.on('closed', () => { win = null })
+  win.on('closed', () => { win = null; trace('window-closed', '窗口被关闭（win=null）') })
+  win.on('hide', () => trace('window-hide', '窗口被隐藏'))
+  win.on('unresponsive', () => trace('window-unresponsive', '窗口无响应'))
+  win.webContents.on('render-process-gone', (_e, d) => trace('render-gone-detail', JSON.stringify(d)))
 
   // 点到桌面其他地方 → 自动收起气泡（省得挂在屏幕上挡视线）
   win.on('blur', () => {
@@ -598,6 +601,32 @@ function createWindow() {
   }
 
   // 单个动作的姿态截图：用来确认「趴/躺/爬/滚」不会被窗口裁掉
+  // 诊断：把窗口真实状态打到 stdout（PET_DIAG=1）。只在排查「看不见」时用。
+  if (process.env.PET_DIAG) {
+    win.webContents.once('did-finish-load', () => {
+      setTimeout(() => {
+        const b = win.getBounds()
+        const d = screen.getDisplayNearestPoint({ x: b.x + b.width / 2, y: b.y + b.height / 2 })
+        console.log('DIAG ' + JSON.stringify({
+          bounds: b,
+          visible: win.isVisible(),
+          opacity: win.getOpacity(),
+          alwaysOnTop: win.isAlwaysOnTop(),
+          destroyed: win.isDestroyed(),
+          display: { bounds: d.bounds, workArea: d.workArea, scaleFactor: d.scaleFactor },
+          allDisplays: screen.getAllDisplays().map((x) => x.bounds),
+          anchor: { ax: config.ax, ay: config.ay },
+          loaded: win.webContents.getURL(),
+          bodySize: '见下'
+        }))
+        win.webContents.executeJavaScript('({ w: innerWidth, h: innerHeight, bg: getComputedStyle(document.body).backgroundColor, opacity: getComputedStyle(document.body).opacity, stage: document.getElementById("stage") ? getComputedStyle(document.getElementById("stage")).transform : "no-stage" })')
+          .then((r) => console.log('DIAG-DOM ' + JSON.stringify(r)))
+          .catch((e) => console.log('DIAG-DOM-ERR ' + e.message))
+          .finally(() => setTimeout(() => app.quit(), 300))
+      }, 2500)
+    })
+  }
+
   if (process.env.PET_POSE) {
     win.webContents.once('did-finish-load', () => {
       const pose = process.env.PET_POSE
@@ -733,7 +762,22 @@ function endDrag(cancel) {
   config.ax = ax
   config.ay = ay
   saveConfig()
-  applyBounds(expanded)       // 立刻贴过去，别等下次拖动
+
+  // 只挪位置，**不要**在这里 setBounds 改尺寸。
+  // 拖拽刚结束就重建窗口尺寸（透明窗口 + 无边框），在 Windows 上很容易
+  // 让窗口整块消失甚至带走进程 —— 这正是「捏一下就没了」的怀疑点之一。
+  const { w, h } = dimsFor(expanded)
+  const display2 = screen.getDisplayNearestPoint({ x: Math.round(ax - 1), y: Math.round(ay - 1) })
+  const wa2 = display2.workArea
+  const nx = Math.min(Math.max(Math.round(ax - w), wa2.x), wa2.x + wa2.width - w)
+  const ny = Math.min(Math.max(Math.round(ay - h), wa2.y), wa2.y + wa2.height - h)
+  const cur = win.getBounds()
+  if (Math.abs(cur.width - w) > 1 || Math.abs(cur.height - h) > 1) {
+    // 尺寸本身不对（比如刚改过缩放）才补齐，同级尺寸只 move
+    win.setBounds({ x: nx, y: ny, width: w, height: h })
+  } else {
+    win.setPosition(nx, ny)
+  }
 
   // 事件链断了才需要通知渲染层把 dragging 状态清掉，不然它会以为还捏在手里
   if (cancel && wasDragging) {
@@ -1147,4 +1191,49 @@ app.on('window-all-closed', () => {
   // 桌宠靠托盘活着：窗口只是隐藏，不退出应用
 })
 
+// ── 可见性救援：万一窗口被甩到所有显示器之外，2.5 秒内自己拉回来 ──
+// 用户口中的「消失了」有一半是这种情况（进程还在，但屏幕上看不到）。
+setInterval(() => {
+  if (!win || win.isDestroyed() || dragOffset || walkTimer) return
+  const b = win.getBounds()
+  const d = screen.getDisplayNearestPoint({
+    x: Math.round(b.x + b.width / 2),
+    y: Math.round(b.y + b.height / 2)
+  })
+  const wa = d.workArea
+  // 与工作区没有任何交集（留 4px 容差）才算真的跑丢
+  const visible = !(
+    b.x + b.width <= wa.x + 4 ||
+    b.x >= wa.x + wa.width - 4 ||
+    b.y + b.height <= wa.y + 4 ||
+    b.y >= wa.y + wa.height - 4
+  )
+  if (!visible) {
+    const def = defaultAnchor()
+    config.ax = def.ax
+    config.ay = def.ay
+    saveConfig()
+    applyBounds(expanded)
+    trace('rescue', '窗口跑到屏幕外，已拉回。原 bounds=' + JSON.stringify(b))
+  }
+}, 2500)
+
 app.on('before-quit', () => { app.isQuitting = true })
+
+// ── 退出取证：现场「捏一下就消失」，必须能分清是崩了还是被关了 ──
+// 主进程异常、渲染进程挂掉、quit 调用栈全部落盘，下次复现直接看 crash.log
+const CRASH_LOG = path.join(app.getPath('userData'), 'crash.log')
+function trace(tag, detail) {
+  try {
+    const line = '[' + new Date().toISOString() + '] ' + tag + ' ' + detail + '\n'
+    fs.appendFileSync(CRASH_LOG, line)
+  } catch { /* 忽略 */ }
+}
+process.on('uncaughtException', (e) => trace('main-uncaught', (e && e.stack) || String(e)))
+process.on('unhandledRejection', (e) => trace('main-rejection', (e && e.stack) || String(e)))
+app.on('render-process-gone', (_e, _wc, d) => trace('render-gone', JSON.stringify(d)))
+app.on('child-process-gone', (_e, d) => trace('child-gone', JSON.stringify(d)))
+app.on('before-quit', () => {
+  const st = new Error('quit-trace').stack || ''
+  trace('quit', st.split('\n').slice(2, 7).join(' | '))
+})
