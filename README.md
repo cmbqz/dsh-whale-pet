@@ -99,7 +99,7 @@
 ### 方式二：从源码跑
 
 ```bash
-git clone <this-repo>
+git clone https://github.com/cmbqz/dsh-whale-pet.git
 cd dsh-whale-pet
 npm install
 npm start
