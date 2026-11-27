@@ -1,0 +1,886 @@
+/**
+ * DSH 鲸鱼桌面桌宠 —— 主进程
+ *
+ * 设计原则（重要）：
+ *   1. 全程不调用任何模型。本文件只有「读本地文件」「写本地配置」和「查余额 HTTP 接口」三类行为，
+ *      不存在任何 chat/completions 调用，所以挂着不消耗 token。
+ *   2. 余额来源三级，自动降级：
+ *      a) 用 DSH 存的账号凭据直连 platform.deepseek.com 取钱包（真·实时，DSH 关着也准）
+ *         凭据每次刷新都重新读文件，DSH 自己续期后这里自动跟上
+ *      b) 若用户另外填了 API key，退一级用 api.deepseek.com/user/balance
+ *      c) 都拿不到，读 DSH 插件写的账本 ~/.dsh/.dshw-usage.json（DSH 关着时是最后的值）
+ *   3. 不缓存错误、不编数字：读不到就显示「—」，并说明原因。
+ *   4. 改 DSH 的配置文件前一定先备份，且提供一键还原（托盘菜单）。
+ */
+
+const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, screen, dialog } = require('electron')
+const path = require('node:path')
+const fs = require('node:fs')
+const os = require('node:os')
+const { spawn } = require('node:child_process')
+
+// ── 路径常量 ────────────────────────────────────────────────
+const HOME = os.homedir()
+const DSH_HOME = path.join(HOME, '.dsh')
+const LEDGER_FILE = path.join(DSH_HOME, '.dshw-usage.json')   // 小鲸鱼插件写的账本
+const CRED_FILE = path.join(DSH_HOME, '.credentials.yaml')    // DSH 存的账号凭据
+const PATCH_FILE = path.join(DSH_HOME, 'profiles', 'desktop', 'cordis.patch.yml')
+const PATCH_BACKUP = PATCH_FILE + '.pet-backup'               // 桌宠改动前的原始备份
+// 配置放用户目录，不放在程序目录：打包后程序可能装在只读位置（Program Files），
+// 往自己目录里写文件会失败，也不符合 Windows 习惯。
+const LEGACY_CONFIG = path.join(__dirname, 'config.json')
+let CONFIG_FILE = null
+function configPath() {
+  if (!CONFIG_FILE) {
+    try { CONFIG_FILE = path.join(app.getPath('userData'), 'config.json') }
+    catch { CONFIG_FILE = path.join(HOME, '.dsh-whale-pet', 'config.json') }
+  }
+  return CONFIG_FILE
+}
+
+const DSH_EXE = 'D:\\dsh\\DeepSeek Harness.exe'
+const WORKBUDDY_EXE = 'D:\\AI\\WorkBuddy\\WorkBuddy.exe'
+
+// 窗口两档尺寸：收起时只有角色，展开时向左上长出气泡区域。
+// 两种尺寸都以「右下角」为锚点，所以切换时角色纹丝不动。
+const PET_W = 262            // 收起态基准宽（未缩放）
+const PET_H = 340            // 收起态基准高：要给台词气泡留出空间，否则会被窗口切一半
+const PANEL_W = 344          // 展开态基准宽
+const PANEL_BASE_H = 288     // 展开态 = 气泡底边距(272) + 顶部留白(16) + 气泡实测高度
+const REFRESH_MS = 25 * 1000
+
+// ── 配置 ────────────────────────────────────────────────────
+const DEFAULT_CONFIG = {
+  ax: null,                // 窗口右下角锚点（null = 首次自动放右下角）
+  ay: null,
+  apiKey: '',              // 可选：填了就用它直连查余额
+  lowBalanceWarn: 2,       // 余额低于此值 → 变红提醒
+  dailyBudget: 5,          // 当日花费超过此值 → 变红提醒
+  showBubble: true,
+  alwaysOnTop: true,
+  target: 'dsh',           // 默认连哪个 Agent：dsh | wb
+  sound: true,             // 点击/展开的音效（本地合成，不联网）
+  say: true,               // 角色会不会冒出小台词
+  scale: 1                 // 角色大小（0.7 ~ 1.6，窗口按同一比例缩放）
+}
+
+let config = { ...DEFAULT_CONFIG }
+
+function loadConfig() {
+  let migrated = false
+  const target = configPath()
+  // 第一次启动新版本：把老的、放在程序目录里的配置搬过来
+  if (!fs.existsSync(target) && fs.existsSync(LEGACY_CONFIG)) {
+    try {
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.copyFileSync(LEGACY_CONFIG, target)
+      migrated = true
+    } catch { /* 搬不过来就用默认值 */ }
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(target, 'utf8'))
+    config = { ...DEFAULT_CONFIG, ...raw }
+    // 兼容旧版存的是左上角坐标 x/y
+    if (typeof config.ax !== 'number' && typeof raw.x === 'number' && typeof raw.y === 'number') {
+      config.ax = raw.x + PET_W
+      config.ay = raw.y + PET_H
+      migrated = true
+    }
+    delete config.x
+    delete config.y
+  } catch {
+    config = { ...DEFAULT_CONFIG }
+  }
+  if (migrated) saveConfig()
+}
+
+function saveConfig() {
+  try {
+    const f = configPath()
+    fs.mkdirSync(path.dirname(f), { recursive: true })
+    fs.writeFileSync(f, JSON.stringify(config, null, 2), 'utf8')
+  } catch { /* 配置写不进去不影响主流程 */ }
+}
+
+/** 托盘里改设置：存盘 + 刷新菜单 + 通知界面 */
+function updateConfig(patch) {
+  config = { ...config, ...patch }
+  saveConfig()
+  if (tray) tray.setContextMenu(buildTrayMenu())
+  if (win && !win.isDestroyed()) {
+    try { win.webContents.send('config:changed', { ...config }) } catch { /* 忽略 */ }
+    applyBounds(expanded)      // 改了大小立刻按新尺寸重排，不用等下次切换
+  }
+}
+
+// ── 北京时间与峰谷价 ────────────────────────────────────────
+// 高峰：北京时间周一至周五 9:00-12:00、14:00-18:00，其余（含周末）为空闲价
+const PEAK_WINDOWS = [[9, 12], [14, 18]]
+
+function beijingNow(now = new Date()) {
+  return new Date(now.getTime() + (now.getTimezoneOffset() + 480) * 60000)
+}
+
+function isPeakAt(bj) {
+  const day = bj.getDay()
+  if (day === 0 || day === 6) return false
+  const h = bj.getHours() + bj.getMinutes() / 60
+  return PEAK_WINDOWS.some(([from, to]) => h >= from && h < to)
+}
+
+function minutesToSwitch(now = new Date()) {
+  const startPeak = isPeakAt(beijingNow(now))
+  for (let m = 1; m <= 60 * 24 * 8; m++) {
+    const t = new Date(now.getTime() + m * 60000)
+    if (isPeakAt(beijingNow(t)) !== startPeak) return m
+  }
+  return 0
+}
+
+function pricingState(now = new Date()) {
+  const peak = isPeakAt(beijingNow(now))
+  return { peak, minutesToSwitch: minutesToSwitch(now) }
+}
+
+// ── 账本读取 ────────────────────────────────────────────────
+const pad2 = (n) => String(n).padStart(2, '0')
+const dayKey = (d) => d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())
+
+function readLedger() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(LEDGER_FILE, 'utf8'))
+    const stat = fs.statSync(LEDGER_FILE)
+    const ageSec = Math.round((Date.now() - stat.mtimeMs) / 1000)
+
+    const events = Array.isArray(raw.events) ? raw.events : []
+    const today = raw.date || null
+    const todayEvents = events.filter((e) => e.day === today)
+    const last = events.length ? events[events.length - 1] : null
+
+    // 今日按模型拆分（谁在花我的钱）
+    const acc = new Map()
+    for (const e of todayEvents) {
+      const key = e.model || '未知模型'
+      const row = acc.get(key) || { model: key, tokens: 0, cost: 0, count: 0 }
+      row.tokens += Number(e.tokens || 0)
+      row.cost += Number(e.cost || 0)
+      row.count += 1
+      acc.set(key, row)
+    }
+    const todayByModel = [...acc.values()].sort((a, b) => b.cost - a.cost)
+
+    // 近 7 天趋势
+    const history = (raw.history && typeof raw.history === 'object') ? raw.history : {}
+    const week = []
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date()
+      d.setDate(d.getDate() - i)
+      const k = dayKey(d)
+      week.push({ day: k, label: k.slice(5).replace('-', '/'), cost: Number(history[k] || 0) })
+    }
+
+    return {
+      balance: typeof raw.lastBalance === 'number' ? raw.lastBalance : null,
+      todayUsage: typeof raw.todayUsage === 'number' ? raw.todayUsage : null,
+      day: today,
+      lastTurnTokens: last ? Number(last.tokens || 0) : null,
+      lastTurn: last
+        ? { tokens: Number(last.tokens || 0), cost: Number(last.cost || 0), model: last.model || '未知', at: Number(last.ts || 0) }
+        : null,
+      turnCount: todayEvents.length,
+      todayByModel,
+      recentEvents: events.slice(-8).reverse().map((e) => ({
+        ts: Number(e.ts || 0),
+        model: e.model || '未知',
+        tokens: Number(e.tokens || 0),
+        cost: Number(e.cost || 0)
+      })),
+      week,
+      source: 'ledger',
+      ageSec,
+      stale: ageSec > 600
+    }
+  } catch {
+    return {
+      balance: null, todayUsage: null, source: 'none',
+      lastTurn: null, turnCount: 0, todayByModel: [], recentEvents: [], week: [],
+      error: '还没读到 DSH 的账本（DSH 没跑过或插件没装）'
+    }
+  }
+}
+
+// ── 账号凭据直连平台（真·实时，不依赖 DSH 在运行）──────────
+/**
+ * 从 DSH 的凭据文件里取出账号 token。
+ * 注意：这是 DSH 自己的登录态，只在本机内存里用，绝不写日志、绝不外发，
+ * 请求目标被硬编码为 platform.deepseek.com 一个域名。
+ * 每次刷新都重读文件，DSH 续期后这里自然拿到新 token。
+ */
+function readAccountToken() {
+  let text
+  try { text = fs.readFileSync(CRED_FILE, 'utf8') } catch { return null }
+
+  const lines = text.split(/\r?\n/)
+  let inBlock = false
+  let blockIndent = -1
+  for (const line of lines) {
+    if (!inBlock) {
+      if (/^\s*deepseek-account-platform\/default:\s*$/.test(line)) {
+        inBlock = true
+        blockIndent = (line.match(/^\s*/) || [''])[0].length
+      }
+      continue
+    }
+    // 已经出了这个块（同级或更浅的缩进）就停
+    if (line.trim() && (line.match(/^\s*/) || [''])[0].length <= blockIndent) break
+    const m = line.match(/^\s*token:\s*["']?([^"'\s]+)["']?\s*$/)
+    if (m) return m[1]
+  }
+  return null
+}
+
+const PLATFORM_SUMMARY = 'https://platform.deepseek.com/api/v0/users/get_user_summary'
+
+/** 用账号 token 直接问平台要钱包余额。查余额不计费、不耗 token。 */
+async function fetchBalanceByAccountToken() {
+  const token = readAccountToken()
+  if (!token) return null
+
+  try {
+    const res = await fetch(PLATFORM_SUMMARY, {
+      // 关键：账号 token 用 x-dsh-auth-token 头，且不能加 Bearer 前缀。
+      // 用 Authorization: Bearer 会被平台判成无效 token（40003）。
+      headers: { 'x-dsh-auth-token': token, accept: 'application/json' },
+      signal: AbortSignal.timeout(12000)
+    })
+    if (res.status === 401 || res.status === 403) {
+      return { error: '账号凭据已失效，打开一次 DSH 重新登录即可' }
+    }
+    if (!res.ok) return { error: '平台接口 HTTP ' + res.status }
+
+    const body = await res.json()
+    if (body && body.code !== 0) {
+      if (body.code === 40003) return { error: '账号凭据已失效，打开一次 DSH 重新登录即可' }
+      return { error: '平台返回：' + (body.msg || ('code ' + body.code)) }
+    }
+    const d = body && body.data && body.data.biz_data
+    if (!d) return { error: '平台没返回钱包数据' }
+
+    const sumOf = (arr) => (Array.isArray(arr)
+      ? arr.filter((w) => String(w.currency || 'CNY').toUpperCase() === 'CNY')
+        .reduce((s, w) => s + Number(w.balance || 0), 0)
+      : 0)
+
+    const toppedUp = sumOf(d.normal_wallets)   // 充值余额
+    const granted = sumOf(d.bonus_wallets)     // 赠送余额
+    const costRow = Array.isArray(d.total_costs)
+      ? d.total_costs.find((c) => String(c.currency || 'CNY').toUpperCase() === 'CNY')
+      : null
+
+    return {
+      balance: toppedUp + granted,
+      toppedUp,
+      granted,
+      totalCost: costRow ? Number(costRow.amount) : null,
+      source: 'account'
+    }
+  } catch (err) {
+    return { error: '请求失败：' + String(err.message || err).slice(0, 60) }
+  }
+}
+
+async function fetchBalanceFromApi() {
+  if (!config.apiKey) return null
+  try {
+    const res = await fetch('https://api.deepseek.com/user/balance', {
+      headers: { Authorization: 'Bearer ' + config.apiKey },
+      signal: AbortSignal.timeout(12000)
+    })
+    if (!res.ok) return { error: 'API key 无效或已过期（HTTP ' + res.status + '）' }
+    const data = await res.json()
+    const infos = Array.isArray(data.balance_infos) ? data.balance_infos : []
+    const cny = infos.find((w) => String(w.currency).toUpperCase() === 'CNY') || infos[0]
+    if (!cny) return { error: '接口没返回余额钱包' }
+    return {
+      balance: Number(cny.total_balance),
+      toppedUp: Number(cny.topped_up_balance),
+      granted: Number(cny.granted_balance),
+      source: 'api'
+    }
+  } catch (err) {
+    return { error: '请求失败：' + String(err.message || err).slice(0, 60) }
+  }
+}
+
+async function getSnapshot() {
+  const ledger = readLedger()
+  const direct = await fetchBalanceByAccountToken()
+
+  const out = {
+    ...ledger,
+    ...pricingState(),
+    hasApiKey: !!config.apiKey,
+    lowBalanceWarn: config.lowBalanceWarn,
+    dailyBudget: config.dailyBudget,
+    updatedAt: new Date().toISOString()
+  }
+
+  if (direct && typeof direct.balance === 'number') {
+    // 一级：账号凭据直连，最准最新，今日已用仍取账本（平台汇总接口不给当日）
+    out.balance = direct.balance
+    out.toppedUp = direct.toppedUp
+    out.granted = direct.granted
+    out.totalCost = direct.totalCost
+    out.source = 'account'
+    out.stale = false
+    out.ageSec = 0
+    out.at = Date.now()
+    out.todayUsage = ledger.todayUsage
+    return out
+  }
+
+  if (direct && direct.error) out.directError = direct.error
+
+  // 二级：用户自己填过 API key 的话用它
+  if (config.apiKey) {
+    const api = await fetchBalanceFromApi()
+    if (api && typeof api.balance === 'number') {
+      out.balance = api.balance
+      out.toppedUp = api.toppedUp
+      out.granted = api.granted
+      out.source = 'api'
+      out.stale = false
+      out.ageSec = 0
+      out.todayUsage = ledger.todayUsage
+    } else if (api && api.error) {
+      out.apiError = api.error
+    }
+  }
+
+  // 三级：留在 readLedger() 的结果上（本地账本，可能不新鲜）
+  return out
+}
+
+// ── 窗口 ────────────────────────────────────────────────────
+let win = null
+let tray = null
+let expanded = false
+
+function defaultAnchor() {
+  const { workArea } = screen.getPrimaryDisplay()
+  return {
+    ax: workArea.x + workArea.width - 12,
+    ay: workArea.y + workArea.height - 12
+  }
+}
+
+let panelContentH = 0        // 渲染层量出来的气泡实际高度（未缩放）
+
+function scaleFactor() {
+  const k = Number(config.scale)
+  return (isFinite(k) && k >= 0.6 && k <= 1.8) ? k : 1
+}
+
+/** 当前该用多大的窗口。两档尺寸都乘同一个缩放系数。 */
+function dimsFor(next) {
+  const k = scaleFactor()
+  const w = next ? PANEL_W : PET_W
+  const baseH = next ? (PANEL_BASE_H + (panelContentH > 0 ? panelContentH : 300)) : PET_H
+  return { w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(baseH * k)) }
+}
+
+function applyBounds(next) {
+  if (!win) return
+  expanded = next
+  const { w, h } = dimsFor(next)
+  const def = defaultAnchor()
+  const ax = typeof config.ax === 'number' ? config.ax : def.ax
+  const ay = typeof config.ay === 'number' ? config.ay : def.ay
+
+  let x = Math.round(ax - w)
+  let y = Math.round(ay - h)
+
+  const display = screen.getDisplayNearestPoint({ x: Math.round(ax - 1), y: Math.round(ay - 1) })
+  const wa = display.workArea
+  x = Math.min(Math.max(x, wa.x), wa.x + wa.width - w)
+  y = Math.min(Math.max(y, wa.y), wa.y + wa.height - h)
+
+  win.setBounds({ x, y, width: w, height: h })
+}
+
+function createWindow() {
+  const def = defaultAnchor()
+  const ax = typeof config.ax === 'number' ? config.ax : def.ax
+  const ay = typeof config.ay === 'number' ? config.ay : def.ay
+
+  const init = dimsFor(false)
+  win = new BrowserWindow({
+    width: init.w,
+    height: init.h,
+    x: Math.round(ax - init.w),
+    y: Math.round(ay - init.h),
+    frame: false,
+    transparent: true,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    skipTaskbar: true,
+    alwaysOnTop: config.alwaysOnTop,
+    hasShadow: false,
+    focusable: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      // 需要让 canvas 读取本地图片像素（抠白底用），file:// 下必须放开
+      webSecurity: false
+    }
+  })
+
+  win.setAlwaysOnTop(config.alwaysOnTop, 'screen-saver')
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'))
+  win.on('closed', () => { win = null })
+
+  // 点到桌面其他地方 → 自动收起气泡（省得挂在屏幕上挡视线）
+  win.on('blur', () => {
+    if (expanded && win && !win.isDestroyed()) {
+      try { win.webContents.send('ui:collapse') } catch { /* 忽略 */ }
+    }
+  })
+
+  if (process.env.PET_SELFTEST) {
+    win.webContents.once('did-finish-load', () => {
+      const runSelfTest = require('./debug-selftest')
+      runSelfTest(win, { app, LEDGER_FILE, pricingState }).catch((e) => {
+        console.error('自检异常:', e)
+        app.quit()
+      })
+    })
+  }
+
+  // 单个动作的姿态截图：用来确认「趴/躺/爬/滚」不会被窗口裁掉
+  if (process.env.PET_POSE) {
+    win.webContents.once('did-finish-load', () => {
+      const pose = process.env.PET_POSE
+      const waitMid = { prone: 900, supine: 900, crawl: 1100, roll: 480, spin: 380, hop: 260 }[pose] || 900
+      setTimeout(async () => {
+        try {
+          await win.webContents.executeJavaScript(`window.__petAction(${JSON.stringify(pose)})`)
+          await new Promise((r) => setTimeout(r, waitMid))
+          const image = await win.webContents.capturePage()
+          const probe = await win.webContents.executeJavaScript(`(() => {
+            const c = document.getElementById('chip')
+            const r = c.getBoundingClientRect()
+            const cx = Math.round(r.left + r.width / 2), cy = Math.round(r.top + r.height / 2)
+            const top = document.elementFromPoint(cx, cy)
+            return { rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)], topAtChip: top ? (top.id || top.className || top.tagName) : 'null', ih: innerHeight, iw: innerWidth }
+          })()`)
+          console.log('胶囊探测:', JSON.stringify(probe))
+          fs.writeFileSync(path.join(__dirname, 'pose-' + pose + '.png'), image.toPNG())
+          console.log('姿态截图完成:', pose)
+        } catch (e) {
+          console.error('姿态截图失败:', e)
+        }
+        app.quit()
+      }, 2600)
+    })
+  }
+
+  if (process.env.PET_SHOT) {
+    win.webContents.once('did-finish-load', () => {
+      const wantOpen = process.env.PET_SHOT === 'open' || process.env.PET_SHOT === 'detail'
+      setTimeout(async () => {
+        try {
+          if (wantOpen) {
+            const fn = process.env.PET_SHOT === 'detail' ? '__petOpenDetail' : '__petOpen'
+            await win.webContents.executeJavaScript(`window.${fn} && window.${fn}()`)
+            await new Promise((r) => setTimeout(r, 1100))
+          }
+          const alpha = await win.webContents.executeJavaScript(`(() => {
+            const c = document.getElementById('whale')
+            const x = c.getContext('2d')
+            const pick = (px, py) => Array.from(x.getImageData(px, py, 1, 1).data)
+            return { 左上: pick(1, 1), 右上: pick(c.width - 2, 1), 左下: pick(1, c.height - 2), 中心: pick(c.width >> 1, c.height >> 1) }
+          })()`)
+          console.log('画布像素 RGBA:', JSON.stringify(alpha))
+          const image = await win.webContents.capturePage()
+          const shotName = process.env.PET_SHOT === 'detail' ? 'shot-detail.png' : wantOpen ? 'shot-open.png' : 'shot.png'
+          fs.writeFileSync(path.join(__dirname, shotName), image.toPNG())
+          console.log('截图已保存')
+        } catch (e) {
+          console.error('截图失败:', e)
+        }
+        app.quit()
+      }, 2600)
+    })
+  }
+}
+
+ipcMain.on('window:set-ignore-mouse', (_e, ignore) => {
+  if (!win) return
+  if (ignore) win.setIgnoreMouseEvents(true, { forward: true })
+  else win.setIgnoreMouseEvents(false)
+})
+
+ipcMain.on('window:set-expanded', (_e, next) => applyBounds(!!next))
+
+// 渲染层把气泡实际高度报上来：面板高度跟着内容长，永远不会把气泡裁一半
+ipcMain.on('ui:panel-height', (_e, h) => {
+  const v = Math.round(Number(h) || 0)
+  if (!(v > 0) || Math.abs(v - panelContentH) < 4) return
+  panelContentH = v
+  if (expanded) applyBounds(true)
+})
+
+// 角色上右键 → 快捷菜单
+ipcMain.on('ui:show-menu', () => {
+  if (!win) return
+  buildQuickMenu().popup({ window: win })
+})
+
+// ── 拖拽（主进程轮询光标，避免鼠标移出窗口后丢事件）──────
+let dragTimer = null
+let dragOffset = null
+
+ipcMain.on('drag:start', () => {
+  if (!win) return
+  const cursor = screen.getCursorScreenPoint()
+  const [wx, wy] = win.getPosition()
+  dragOffset = { dx: cursor.x - wx, dy: cursor.y - wy }
+  if (dragTimer) clearInterval(dragTimer)
+  dragTimer = setInterval(() => {
+    if (!win || !dragOffset) return
+    const c = screen.getCursorScreenPoint()
+    win.setPosition(c.x - dragOffset.dx, c.y - dragOffset.dy)
+  }, 16)
+})
+
+ipcMain.on('drag:end', () => {
+  if (dragTimer) { clearInterval(dragTimer); dragTimer = null }
+  dragOffset = null
+  if (!win) return
+
+  const b = win.getBounds()
+  let ax = b.x + b.width      // 记住右下角，切换两档尺寸时位置不会漂
+  let ay = b.y + b.height
+
+  // 贴边吸附：松手时离屏幕边缘够近就吸过去，省得每次都要对准
+  const display = screen.getDisplayNearestPoint({ x: Math.round(ax - 1), y: Math.round(ay - 1) })
+  const wa = display.workArea
+  const SNAP = 26
+  if (Math.abs(ax - (wa.x + wa.width)) <= SNAP) ax = wa.x + wa.width
+  else if (Math.abs(b.x - wa.x) <= SNAP) ax = wa.x + b.width
+  if (Math.abs(ay - (wa.y + wa.height)) <= SNAP) ay = wa.y + wa.height
+  else if (Math.abs(b.y - wa.y) <= SNAP) ay = wa.y + b.height
+
+  config.ax = ax
+  config.ay = ay
+  saveConfig()
+  applyBounds(expanded)       // 立刻贴过去，别等下次拖动
+})
+
+// ── 数据 IPC ────────────────────────────────────────────────
+ipcMain.handle('data:get', async () => getSnapshot())
+ipcMain.handle('config:get', () => ({ ...config }))
+ipcMain.handle('config:set', (_e, patch) => {
+  // 走 updateConfig：存盘 + 刷新托盘 + 通知界面 + 按新尺寸重排窗口
+  updateConfig(patch)
+  return { ...config }
+})
+
+// ── 唤起 Agent ──────────────────────────────────────────────
+function launch(exe, label) {
+  if (!fs.existsSync(exe)) {
+    dialog.showMessageBox({ type: 'warning', message: label + ' 没找到', detail: '路径：' + exe })
+    return
+  }
+  try {
+    const child = spawn(exe, [], { detached: true, stdio: 'ignore' })
+    child.unref()
+  } catch (err) {
+    dialog.showMessageBox({ type: 'error', message: '启动失败', detail: String(err.message || err) })
+  }
+}
+
+ipcMain.on('agent:open', (_e, target) => {
+  if (target === 'wb') launch(WORKBUDDY_EXE, 'WorkBuddy')
+  else launch(DSH_EXE, 'DeepSeek Harness')
+})
+ipcMain.on('agent:open-dsh', () => launch(DSH_EXE, 'DeepSeek Harness'))
+ipcMain.on('agent:open-workbuddy', () => launch(WORKBUDDY_EXE, 'WorkBuddy'))
+
+// ── DSH 配置读写（模型 / 推理档位）───────────────────────────
+function readPatch() {
+  try { return fs.readFileSync(PATCH_FILE, 'utf8') } catch { return null }
+}
+
+function backupOnce() {
+  try {
+    if (!fs.existsSync(PATCH_BACKUP) && fs.existsSync(PATCH_FILE)) {
+      fs.copyFileSync(PATCH_FILE, PATCH_BACKUP)
+    }
+  } catch { /* 备份失败就别改文件了，下面的写入会报错 */ }
+}
+
+function readDshSettings() {
+  const yml = readPatch()
+  if (!yml) return { model: null, effort: null, ok: false }
+  const model = (yml.match(/^\s*model:\s*(\S+)/m) || [])[1] || null
+  const effort = (yml.match(/reasoningEffort:\s*(\w+)/) || [])[1] || null
+  return { model, effort, ok: true }
+}
+
+/** 改 yml 里 agent-default-model 那一段，只替换目标行，其它内容原样保留 */
+function patchDshSettings({ model, effort }) {
+  const yml = readPatch()
+  if (!yml) return { ok: false, error: '找不到 DSH 配置文件：' + PATCH_FILE }
+  let out = yml
+
+  if (model) {
+    if (/^\s*model:\s*\S+/m.test(out)) {
+      out = out.replace(/^(\s*)model:\s*\S+/m, (_m, sp) => sp + 'model: ' + model)
+    } else {
+      return { ok: false, error: '配置文件里没有 model 那一行，为避免改坏先不动' }
+    }
+  }
+  if (effort) {
+    if (/reasoningEffort:\s*\w+/.test(out)) {
+      out = out.replace(/reasoningEffort:\s*\w+/, 'reasoningEffort: ' + effort)
+    } else {
+      out = out.replace(/^(\s*)model:\s*\S+/m, (m) => m + '\n    reasoningEffort: ' + effort)
+    }
+  }
+  if (out === yml) return { ok: true, unchanged: true }
+
+  try {
+    backupOnce()
+    fs.writeFileSync(PATCH_FILE, out, 'utf8')
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: String(err.message || err) }
+  }
+}
+
+function restoreBackup() {
+  try {
+    if (!fs.existsSync(PATCH_BACKUP)) return { ok: false, error: '没有备份可还原（还没改过 DSH 配置）' }
+    fs.copyFileSync(PATCH_BACKUP, PATCH_FILE)
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: String(err.message || err) }
+  }
+}
+
+ipcMain.handle('dsh:get-settings', () => readDshSettings())
+
+ipcMain.handle('dsh:set-settings', (_e, patch) => {
+  const clean = {}
+  if (patch && typeof patch.model === 'string' && patch.model.trim()) {
+    const m = patch.model.trim()
+    if (!/^[A-Za-z0-9._:\/-]{2,80}$/.test(m)) return { ok: false, error: '模型名格式不对' }
+    clean.model = m
+  }
+  if (patch && typeof patch.effort === 'string') {
+    if (!['low', 'medium', 'high'].includes(patch.effort)) return { ok: false, error: '档位无效' }
+    clean.effort = patch.effort
+  }
+  return patchDshSettings(clean)
+})
+
+ipcMain.handle('dsh:restore', () => restoreBackup())
+ipcMain.handle('dsh:get-reasoning', () => readDshSettings().effort)
+
+// ── 开机自启 ────────────────────────────────────────────────
+function isAutoLaunchOn() {
+  try { return app.getLoginItemSettings({ args: ['.'] }).openAtLogin } catch { return false }
+}
+
+function setAutoLaunch(on) {
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: on,
+      path: process.execPath,
+      args: [path.join(__dirname, 'main.js')]
+    })
+    return true
+  } catch { return false }
+}
+
+// ── 角色上的右键快捷菜单 ────────────────────────────────────
+function buildQuickMenu() {
+  const send = (ch, payload) => {
+    if (win && !win.isDestroyed()) { try { win.webContents.send(ch, payload) } catch { /* 忽略 */ } }
+  }
+  return Menu.buildFromTemplate([
+    { label: '看余额明细', click: () => send('ui:open-panel') },
+    { type: 'separator' },
+    { label: '打开 DeepSeek Harness', click: () => launch(DSH_EXE, 'DeepSeek Harness') },
+    { label: '打开 WorkBuddy', click: () => launch(WORKBUDDY_EXE, 'WorkBuddy') },
+    { type: 'separator' },
+    {
+      label: '角色大小',
+      submenu: [0.7, 0.85, 1, 1.2, 1.45].map((v) => ({
+        label: Math.round(v * 100) + '%' + (Math.abs(scaleFactor() - v) < 0.01 ? '   ✓' : ''),
+        click: () => updateConfig({ scale: v })
+      }))
+    },
+    { label: '立即刷新', click: async () => {
+      if (!win || win.isDestroyed()) return
+      const snap = await getSnapshot()
+      send('data:update', snap)
+    } },
+    { type: 'separator' },
+    { label: '操作说明', click: () => {
+      dialog.showMessageBox({
+        type: 'info',
+        message: '桌宠怎么玩',
+        detail: [
+          '点左下角「¥ 胶囊」：打开/收起信息面板（唯一入口）',
+          '单击角色：逗它一下（压扁/跳/摇/打滚/爬，随机）',
+          '双击角色：转一圈 + 冒爱心',
+          '按住头顶 0.7 秒：摸头',
+          '按住身体 0.9 秒：趴下 / 躺下',
+          '拖动：移动位置，松手自动贴边',
+          '右键角色：这个菜单',
+          '托盘右键：大小、提醒阈值、音效、台词、开机自启'
+        ].join('\n')
+      })
+    } },
+    { label: '隐藏桌宠', click: () => { if (win) win.hide() } },
+    { label: '退出', click: () => { app.isQuitting = true; app.quit() } }
+  ])
+}
+
+// ── 托盘 ────────────────────────────────────────────────────
+function buildTrayMenu() {
+  const s = readDshSettings()
+  const effort = s.effort || '未知'
+  return Menu.buildFromTemplate([
+    { label: '打开 DeepSeek Harness', click: () => launch(DSH_EXE, 'DeepSeek Harness') },
+    { label: '打开 WorkBuddy', click: () => launch(WORKBUDDY_EXE, 'WorkBuddy') },
+    { type: 'separator' },
+    {
+      label: 'DSH 推理档位（当前 ' + effort + '）',
+      submenu: ['low', 'medium', 'high'].map((lv) => ({
+        label: lv + (lv === effort ? '  ✓' : ''),
+        click: () => {
+          const r = patchDshSettings({ effort: lv })
+          tray.setContextMenu(buildTrayMenu())
+          dialog.showMessageBox({
+            type: r.ok ? 'info' : 'error',
+            message: r.ok ? '已改为 ' + lv : '改失败',
+            detail: r.ok ? '重启 DeepSeek Harness 后生效。' : (r.error || '')
+          })
+        }
+      }))
+    },
+    {
+      label: '还原 DSH 原始配置',
+      click: () => {
+        const r = restoreBackup()
+        tray.setContextMenu(buildTrayMenu())
+        dialog.showMessageBox({
+          type: r.ok ? 'info' : 'warning',
+          message: r.ok ? '已还原' : '没还原',
+          detail: r.ok ? '已恢复成桌宠第一次改动前的配置，重启 DSH 生效。' : (r.error || '')
+        })
+      }
+    },
+    {
+      label: '角色大小（当前 ' + Math.round(scaleFactor() * 100) + '%）',
+      submenu: [0.7, 0.85, 1, 1.2, 1.45].map((v) => ({
+        label: Math.round(v * 100) + '%' + (Math.abs(scaleFactor() - v) < 0.01 ? '   ✓' : ''),
+        click: () => updateConfig({ scale: v })
+      }))
+    },
+    {
+      label: '提醒设置',
+      submenu: [
+        {
+          label: '余额低于（当前 ¥' + config.lowBalanceWarn + '）',
+          submenu: [0.5, 1, 2, 5, 10].map((v) => ({
+            label: '¥' + v + (config.lowBalanceWarn === v ? '   ✓' : ''),
+            click: () => updateConfig({ lowBalanceWarn: v })
+          }))
+        },
+        {
+          label: '每日预算（当前 ¥' + config.dailyBudget + '）',
+          submenu: [1, 2, 5, 10, 20, 50].map((v) => ({
+            label: '¥' + v + (config.dailyBudget === v ? '   ✓' : ''),
+            click: () => updateConfig({ dailyBudget: v })
+          }))
+        },
+        { type: 'separator' },
+        {
+          label: '音效',
+          type: 'checkbox',
+          checked: !!config.sound,
+          click: (item) => updateConfig({ sound: item.checked })
+        },
+        {
+          label: '随机台词',
+          type: 'checkbox',
+          checked: !!config.say,
+          click: (item) => updateConfig({ say: item.checked })
+        }
+      ]
+    },
+    {
+      label: '开机自动启动',
+      type: 'checkbox',
+      checked: isAutoLaunchOn(),
+      click: (item) => { setAutoLaunch(item.checked) }
+    },
+    { type: 'separator' },
+    {
+      label: '操作说明',
+      click: () => {
+        dialog.showMessageBox({
+          type: 'info',
+          message: '桌宠怎么玩',
+          detail: [
+            '点左下角的「¥ 胶囊」：打开/收起信息面板（唯一入口）',
+            '单击角色：逗它一下（压扁/跳/摇/打滚/爬，随机）',
+            '双击角色：转一圈 + 冒爱心',
+            '按住头顶 0.7 秒：摸头（会害羞）',
+            '按住身体 0.9 秒：趴下 / 躺下',
+            '拖动：移动位置，松手自动贴边',
+            '右键角色：快捷菜单（看明细、开程序、改大小）',
+            '托盘右键：角色大小、提醒阈值、音效、台词、开机自启'
+          ].join('\n')
+        })
+      }
+    },
+    { label: '显示/隐藏桌宠', click: () => { if (win) win.isVisible() ? win.hide() : win.show() } },
+    { label: '退出', click: () => { app.isQuitting = true; app.quit() } }
+  ])
+}
+
+function createTray() {
+  try {
+    let icon = nativeImage.createFromPath(path.join(__dirname, 'assets', 'whale-idle.png'))
+    if (!icon.isEmpty()) icon = icon.resize({ width: 16, height: 16 })
+    tray = new Tray(icon)
+    tray.setToolTip('DSH 鲸鱼桌宠')
+    tray.setContextMenu(buildTrayMenu())
+    tray.on('click', () => { if (win) { win.show(); win.focus() } })
+  } catch { /* 托盘失败不影响桌宠本体 */ }
+}
+
+// ── 生命周期 ────────────────────────────────────────────────
+app.whenReady().then(() => {
+  loadConfig()
+  createWindow()
+  createTray()
+
+  setInterval(async () => {
+    if (!win || win.isDestroyed()) return
+    try { win.webContents.send('data:update', await getSnapshot()) } catch { /* 窗口可能正在关闭 */ }
+  }, REFRESH_MS)
+})
+
+app.on('window-all-closed', () => {
+  // 桌宠靠托盘活着：窗口只是隐藏，不退出应用
+})
+
+app.on('before-quit', () => { app.isQuitting = true })

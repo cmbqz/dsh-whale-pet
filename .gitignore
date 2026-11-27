@@ -1,0 +1,11 @@
+node_modules/
+dist/
+config.json
+selftest-report.json
+shot.png
+shot-open.png
+shot-detail.png
+pose-*.png
+*.log
+.DS_Store
+Thumbs.db

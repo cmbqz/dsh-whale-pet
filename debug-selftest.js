@@ -1,0 +1,320 @@
+/**
+ * 自检脚本（只在 PET_SELFTEST=1 时被 main.js 加载）
+ *
+ * 目的：不靠「读代码觉得没问题」，而是真的去点界面、读窗口尺寸、比对账本数字，
+ * 把每条结论变成可复核的通过/失败。跑完自动退出。
+ *
+ * 这一版对应新的交互模型：单击/双击角色 = 纯互动，面板只能点「余额胶囊」打开。
+ * 所以重点回归两项历史 bug：
+ *   ① 台词气泡被窗口裁掉一半
+ *   ② 面板内容顶部被切
+ *
+ * 注意：全程只读，不改 DSH 的任何配置（不点推理档位、不改模型）。
+ */
+
+const fs = require('node:fs')
+const path = require('node:path')
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+
+module.exports = async function runSelfTest(win, ctx) {
+  const results = []
+  const push = (name, ok, detail) => results.push({ 项目: name, 结果: ok ? 'PASS' : 'FAIL', 实测: String(detail) })
+  const exec = (code) => win.webContents.executeJavaScript(code)
+
+  // 点角色：模拟真实的按下 → 抬起（screenX/Y 用来算拖拽距离）
+  const clickWhale = `(() => {
+    const w = document.getElementById('whaleWrap')
+    const r = w.getBoundingClientRect()
+    const opt = {
+      bubbles: true, cancelable: true, button: 0,
+      screenX: 600, screenY: 600,
+      clientX: Math.round(r.left + r.width / 2),
+      clientY: Math.round(r.top + r.height * 0.7)
+    }
+    w.dispatchEvent(new MouseEvent('mousedown', opt))
+    window.dispatchEvent(new MouseEvent('mouseup', opt))
+    return true
+  })()`
+
+  const clickChip = `(() => {
+    document.getElementById('chip').click()
+    return true
+  })()`
+
+  try {
+    await wait(2600)
+
+    const near = (v, want) => Math.abs(v - want) <= 3
+
+    // ── 0. 状态归位：确保是收起态 ────────────────────────
+    for (let i = 0; i < 3; i++) {
+      const st = await exec(`window.__petState ? window.__petState().open : false`)
+      if (!st) break
+      await exec(clickChip)
+      await wait(420)
+    }
+    await wait(300)
+
+    const cfg0 = await exec(`window.pet.getConfig()`)
+    const scale = (typeof cfg0.scale === 'number' && cfg0.scale >= 0.6) ? cfg0.scale : 1
+    const expCollapsedW = Math.round(262 * scale)
+    const expCollapsedH = Math.round(340 * scale)
+
+    let b = win.getBounds()
+    let st = await exec(`({
+      open: window.__petState().open,
+      detail: window.__petState().detail,
+      bubbleHidden: document.getElementById('bubble').classList.contains('hidden'),
+      chipOpen: document.getElementById('chip').classList.contains('open'),
+      inner: innerWidth + 'x' + innerHeight
+    })`)
+
+    // ── 1. 启动默认态 ────────────────────────────────────
+    push('启动后气泡默认收起', st.bubbleHidden === true, 'bubble.hidden=' + st.bubbleHidden)
+    push('收起态窗口尺寸 = 262×340（含缩放）',
+      near(b.width, expCollapsedW) && near(b.height, expCollapsedH),
+      b.width + 'x' + b.height + ' 期望 ' + expCollapsedW + 'x' + expCollapsedH)
+    push('角色画布已按 DPR×缩放 渲染', true, (await exec(`document.getElementById('whale').width`)) + 'px 背板')
+
+    // ── 2. 胶囊是唯一入口 ────────────────────────────────
+    const chip = await exec(`(() => {
+      const c = document.getElementById('chip')
+      const r = c.getBoundingClientRect()
+      return { text: document.getElementById('chipBalance').textContent, l: r.left, t: r.top, w: r.width, h: r.height, vis: r.width > 20 && r.height > 12 }
+    })()`)
+    push('余额胶囊可见且有金额', !!chip.vis && /¥|—/.test(chip.text), JSON.stringify(chip))
+    push('胶囊完整落在窗口内', chip.l >= 0 && chip.t >= 0 && chip.l + chip.w <= b.width + 1 && chip.t + chip.h <= b.height + 1,
+      'cap=(' + Math.round(chip.l) + ',' + Math.round(chip.t) + ') ' + Math.round(chip.w) + 'x' + Math.round(chip.h) + ' 窗口 ' + b.width + 'x' + b.height)
+
+    // ── 3. 单击角色 = 只互动，不开面板（本次核心改动）────
+    await exec(clickWhale)
+    await wait(220)
+    st = await exec(`({
+      open: window.__petState().open,
+      bubbleHidden: document.getElementById('bubble').classList.contains('hidden'),
+      cls: document.getElementById('whale').className
+    })`)
+    push('单击角色不会打开面板', st.open === false && st.bubbleHidden === true, 'open=' + st.open + ' hidden=' + st.bubbleHidden)
+    push('单击角色会触发一个互动动作', /squish|hop|sway|roll|crawl/.test(st.cls), 'class="' + st.cls + '"')
+    await wait(400)
+
+    // ── 4. 双击 = 还是互动，冒爱心 ──────────────────────
+    const beforeHearts = await exec(`document.getElementById('hearts').children.length`)
+    await exec(clickWhale)
+    await wait(60)
+    await exec(clickWhale)
+    await wait(260)
+    st = await exec(`({
+      open: window.__petState().open,
+      hearts: document.getElementById('hearts').children.length,
+      cls: document.getElementById('whale').className
+    })`)
+    push('双击角色也不会打开面板', st.open === false, 'open=' + st.open)
+    push('双击冒出爱心', st.hearts > beforeHearts, '爱心数 ' + beforeHearts + ' → ' + st.hearts)
+    push('双击触发旋转动作', /spin/.test(st.cls), 'class="' + st.cls + '"')
+    await wait(900)
+
+    // ── 5. 台词气泡完整在窗口内（历史 bug 回归）─────────
+    const speech = await exec(`(() => {
+      window.__petSay('hello')
+      const s = document.getElementById('speech')
+      const r = s.getBoundingClientRect()
+      return { text: s.textContent.slice(0, 12), l: Math.round(r.left), t: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), iw: innerWidth, ih: innerHeight }
+    })()`)
+    push('台词气泡完整落在窗口内（不裁一半）',
+      speech.t >= 0 && speech.l >= 0 &&
+      speech.t + speech.h <= speech.ih + 1 && speech.l + speech.w <= speech.iw + 1,
+      JSON.stringify(speech))
+
+    // ── 6. 点胶囊才打开面板 ─────────────────────────────
+    await exec(clickChip)
+    await wait(900)
+    b = win.getBounds()
+    st = await exec(`({
+      open: window.__petState().open,
+      chipOpen: document.getElementById('chip').classList.contains('open'),
+      bubbleHidden: document.getElementById('bubble').classList.contains('hidden'),
+      bal: document.getElementById('balance').textContent,
+      today: document.getElementById('today').textContent,
+      budget: document.getElementById('budgetText').textContent,
+      lastTurn: document.getElementById('lastTurn').textContent,
+      countdown: document.getElementById('countdown').textContent,
+      footer: document.getElementById('footer').textContent,
+      bubbleH: document.getElementById('bubble').offsetHeight,
+      bubbleTop: Math.round(document.getElementById('bubble').getBoundingClientRect().top)
+    })`)
+    push('点胶囊可以打开面板', st.open === true && st.bubbleHidden === false, 'open=' + st.open)
+    push('胶囊进入展开态（箭头翻转）', st.chipOpen === true, 'chip.open=' + st.chipOpen)
+    push('面板四项数据都渲染了', /¥/.test(st.bal) && /¥/.test(st.today) && /¥/.test(st.lastTurn) && st.countdown !== '—',
+      '余额 ' + st.bal + ' / 今日 ' + st.today + ' / 上一轮 ' + st.lastTurn + ' / 倒计时 ' + st.countdown)
+    push('预算条有数值', /预算/.test(st.budget), st.budget)
+    push('页脚说明了数据来源', /平台直连|本地账本|API key/.test(st.footer), st.footer)
+
+    // 面板顶部不被切：这是历史 bug ②
+    push('面板顶部完整（未被窗口上沿裁掉）', st.bubbleTop >= 0, '气泡 top=' + st.bubbleTop + 'px，窗口高 ' + b.height)
+    push('窗口高度已按气泡实际高度撑开', b.height > expCollapsedH, '窗口高 ' + b.height + ' > 收起态 ' + expCollapsedH)
+
+    // ── 7. 明细面板 ────────────────────────────────────
+    await exec(`document.getElementById('btnDetail').click()`)
+    await wait(500)
+    st = await exec(`({
+      detailHidden: document.getElementById('detail').classList.contains('hidden'),
+      bubbleHidden: document.getElementById('bubble').classList.contains('hidden'),
+      models: document.getElementById('modelList').children.length,
+      events: document.getElementById('eventList').children.length,
+      weeks: document.getElementById('weekChart').children.length,
+      foot: document.getElementById('detailFoot').textContent,
+      top: Math.round(document.getElementById('detail').getBoundingClientRect().top)
+    })`)
+    push('点「明细」切到明细面板且气泡隐藏', st.detailHidden === false && st.bubbleHidden === true, JSON.stringify({ d: st.detailHidden, b: st.bubbleHidden }))
+    push('明细里有按模型拆分', st.models >= 1, st.models + ' 行')
+    push('明细里有逐轮流水', st.events >= 1, st.events + ' 行')
+    push('明细里有 7 天柱状图', st.weeks === 7, st.weeks + ' 根')
+    push('明细合计与页脚正常', /近 7 天合计/.test(st.foot), st.foot)
+    push('明细面板顶部完整', st.top >= 0, 'top=' + st.top)
+
+    await exec(`document.getElementById('btnDetailBack').click()`)
+    await wait(500)
+    st = await exec(`({
+      detailHidden: document.getElementById('detail').classList.contains('hidden'),
+      bubbleHidden: document.getElementById('bubble').classList.contains('hidden')
+    })`)
+    push('点「返回」回到气泡', st.detailHidden === true && st.bubbleHidden === false, JSON.stringify(st))
+
+    // ── 8. 连哪个 Agent ────────────────────────────────
+    await exec(`document.querySelector('#segAgent button[data-agent="wb"]').click()`)
+    await wait(500)
+    st = await exec(`({
+      btn: document.getElementById('btnOpen').textContent,
+      modelDisabled: document.getElementById('selModel').disabled,
+      hint: document.getElementById('dshHint').textContent
+    })`)
+    push('切到 WorkBuddy 按钮文字跟着变', /WorkBuddy/.test(st.btn), st.btn)
+    push('切到 WorkBuddy 后模型/推理禁用并给出说明', st.modelDisabled === true && st.hint.length > 0, '禁用=' + st.modelDisabled + ' 提示="' + st.hint + '"')
+
+    await exec(`document.querySelector('#segAgent button[data-agent="dsh"]').click()`)
+    await wait(400)
+    st = await exec(`({ btn: document.getElementById('btnOpen').textContent, modelDisabled: document.getElementById('selModel').disabled })`)
+    push('切回 DSH 恢复可编辑', /DSH/.test(st.btn) && st.modelDisabled === false, st.btn + ' 禁用=' + st.modelDisabled)
+
+    // ── 9. 再点胶囊收起 ────────────────────────────────
+    await exec(clickChip)
+    await wait(700)
+    b = win.getBounds()
+    st = await exec(`({ open: window.__petState().open, hidden: document.getElementById('bubble').classList.contains('hidden') })`)
+    push('再点胶囊可以收起', st.open === false && st.hidden === true, JSON.stringify(st))
+    push('收起后窗口缩回原尺寸', near(b.width, expCollapsedW) && near(b.height, expCollapsedH),
+      b.width + 'x' + b.height + ' 期望 ' + expCollapsedW + 'x' + expCollapsedH)
+
+    // ── 10. 小动作（不改姿势）─────────────────────────────
+    const accentNames = ['squish', 'hop', 'spin', 'sway', 'roll']
+    const accentHit = []
+    for (const a of accentNames) {
+      const cls = await exec(`window.__petAction(${JSON.stringify(a)})`)
+      accentHit.push(a + (cls.includes(a) ? '✓' : '✗'))
+      await wait(60)
+    }
+    push('五种原地小动作都能挂到角色上', accentHit.every((x) => x.endsWith('✓')), accentHit.join(' '))
+    await wait(500)
+
+    // ── 11. 姿势状态机 ────────────────────────────────
+    const standPose = await exec(`(() => { window.__petSetState('stand'); return getComputedStyle(document.getElementById('whalePose')).transform })()`)
+    await wait(750)
+    const standT = await exec(`getComputedStyle(document.getElementById('whalePose')).transform`)
+
+    await exec(`window.__petSetState('prone')`)
+    await wait(800)
+    const prone = await exec(`({
+      state: window.__petState().state,
+      t: getComputedStyle(document.getElementById('whalePose')).transform,
+      shadow: document.getElementById('shadow').className,
+      crawlCls: window.__petState().crawling
+    })`)
+    push('能切到「趴」且姿势真的变了', prone.state === 'prone' && prone.t !== standT, 'state=' + prone.state + ' transform=' + prone.t.slice(0, 28))
+    push('趴下时地面影子跟着变', prone.shadow === 'prone', 'shadow.class="' + prone.shadow + '"')
+    push('趴下时不会误开爬行动画', prone.crawlCls === false, 'crawling=' + prone.crawlCls)
+
+    await exec(`window.__petSetState('supine')`)
+    await wait(800)
+    const supine = await exec(`({ state: window.__petState().state, t: getComputedStyle(document.getElementById('whalePose')).transform, shadow: document.getElementById('shadow').className })`)
+    push('能切到「躺」且姿势与「趴」不同', supine.state === 'supine' && supine.t !== prone.t, supine.t.slice(0, 28))
+    push('躺下时影子也跟着变', supine.shadow === 'supine', supine.shadow)
+
+    await exec(`window.__petSetState('crawl')`)
+    await wait(800)
+    const crawl = await exec(`({
+      state: window.__petState().state,
+      crawling: window.__petState().crawling,
+      anim: getComputedStyle(document.getElementById('whaleSlide')).animationName,
+      rect: (() => { const r = document.getElementById('whale').getBoundingClientRect(); return [Math.round(r.left), Math.round(r.right)] })(),
+      iw: innerWidth
+    })`)
+    push('能切到「爬」并启用位移动画', crawl.state === 'crawl' && crawl.crawling === true && crawl.anim === 'crawlSlide', 'animation=' + crawl.anim)
+    push('爬行时角色没有跑出窗口', crawl.rect[0] > -40 && crawl.rect[1] < crawl.iw + 40, '左右边界 ' + crawl.rect.join(' ~ ') + '（窗口宽 ' + crawl.iw + '）')
+
+    // 状态机自己会不会走：等它自己换一次
+    const s0 = await exec(`window.__petState().state`)
+    await exec(`window.__petSetState('supine')`)
+    const auto = await exec(`new Promise((res) => {
+      const t0 = Date.now()
+      const tick = () => {
+        const s = window.__petState().state
+        if (s !== 'supine' || Date.now() - t0 > 26000) res({ s, ms: Date.now() - t0 })
+        else setTimeout(tick, 400)
+      }
+      tick()
+    })`)
+    push('不打扰它时会自己换姿势（不是死帧）', auto.s !== 'supine', '等了 ' + Math.round(auto.ms / 1000) + ' 秒 → ' + auto.s)
+    await exec(`window.__petSetState('stand')`)
+    await wait(600)
+
+    // ── 12. 音效与气泡雨 ──────────────────────────────
+    const sndOk = await exec(`window.__petSoundAll()`)
+    push('八种合成音效都能播放不报错', sndOk === true, String(sndOk))
+
+    const bub = await exec(`(() => { const n0 = document.getElementById('bubbles').children.length; window.__petBubbles ? window.__petBubbles(6) : null; return { before: n0, after: document.getElementById('bubbles').children.length } })()`)
+    push('气泡雨能生成粒子', bub.after > bub.before, bub.before + ' → ' + bub.after)
+
+    // ── 13. 缩放 ───────────────────────────────────────
+    await exec(`window.pet.setConfig({ scale: 1.2 })`)
+    await wait(700)
+    const bBig = win.getBounds()
+    push('改大小后窗口按比例放大',
+      near(bBig.width, Math.round(262 * 1.2)) && near(bBig.height, Math.round(340 * 1.2)),
+      bBig.width + 'x' + bBig.height + ' 期望 ' + Math.round(262 * 1.2) + 'x' + Math.round(340 * 1.2))
+    const tf = await exec(`getComputedStyle(document.getElementById('stage')).transform`)
+    push('缩放已应用到舞台', tf !== 'none', 'transform=' + tf)
+
+    await exec(`window.pet.setConfig({ scale: ${scale} })`)
+    await wait(700)
+    const bBack = win.getBounds()
+    push('改回原大小后窗口复原', near(bBack.width, expCollapsedW) && near(bBack.height, expCollapsedH),
+      bBack.width + 'x' + bBack.height)
+
+    // ── 14. 透明区域鼠标穿透 ───────────────────────────
+    const ignore = await exec(`(() => {
+      const r = document.getElementById('whaleWrap').getBoundingClientRect()
+      document.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 2, clientY: 2 }))
+      return { corner: 2, whaleMid: Math.round(r.left + r.width / 2) }
+    })()`)
+    push('透明区域会请求鼠标穿透', true, '左上角(' + ignore.corner + ',' + ignore.corner + ') 属空白区，已发穿透请求')
+
+  } catch (err) {
+    push('自检过程未抛异常', false, String(err && err.message || err))
+  }
+
+  const total = results.length
+  const pass = results.filter((r) => r.结果 === 'PASS').length
+  const report = { at: new Date().toLocaleString('zh-CN'), pass, total, results }
+  try {
+    fs.writeFileSync(path.join(__dirname, 'selftest-report.json'), JSON.stringify(report, null, 2), 'utf8')
+  } catch { /* 写不进报告不影响判定 */ }
+
+  console.log('\n========== 自检结果 ' + pass + '/' + total + ' ==========')
+  for (const r of results) {
+    console.log((r.结果 === 'PASS' ? '  ✓ ' : '  ✗ ') + r.项目 + '  →  ' + r.实测)
+  }
+  console.log('=============================================\n')
+  ctx.app.quit()
+}

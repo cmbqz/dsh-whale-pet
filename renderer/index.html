@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline';" />
+  <title>DSH 鲸鱼桌宠</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="stage">
+    <!-- 气泡：只有点「余额胶囊」才展开，点角色本体不会开 -->
+    <div id="bubble" class="hidden">
+      <!-- 数据区 -->
+      <div class="bubble-row main">
+        <span class="label">余额</span>
+        <span id="balance" class="value">—</span>
+        <span id="period" class="tag valley">谷</span>
+      </div>
+      <div class="bubble-row">
+        <span class="label">今日已用</span>
+        <span id="today" class="value small">—</span>
+        <button id="btnDetail" class="link">明细 ›</button>
+      </div>
+      <div id="budgetWrap" class="budget">
+        <div class="budget-bar"><i id="budgetFill"></i></div>
+        <span id="budgetText" class="budget-text"></span>
+      </div>
+      <div class="bubble-row">
+        <span class="label">上一轮</span>
+        <span id="lastTurn" class="value small">—</span>
+        <span id="lastTurnTokens" class="sub">—</span>
+      </div>
+      <div class="bubble-row">
+        <span class="label" id="countdownLabel">距价格切换</span>
+        <span id="countdown" class="value small">—</span>
+      </div>
+
+      <div id="tip" class="tip"></div>
+
+      <!-- 连接区：连哪个 Agent + 用哪个模型 -->
+      <div class="sect">
+        <div class="sect-title">连哪个</div>
+        <div class="row">
+          <div class="seg" id="segAgent">
+            <button data-agent="dsh" class="on">DSH</button>
+            <button data-agent="wb">WorkBuddy</button>
+          </div>
+        </div>
+        <div class="row">
+          <span class="label w">模型</span>
+          <select id="selModel" class="sel">
+            <option value="">读取中…</option>
+          </select>
+          <button id="btnModelEdit" class="mini" title="手动输入模型名">改</button>
+        </div>
+        <div class="row">
+          <span class="label w">推理</span>
+          <div class="seg small" id="segEffort">
+            <button data-effort="low">low</button>
+            <button data-effort="medium">medium</button>
+            <button data-effort="high">high</button>
+          </div>
+        </div>
+        <div id="dshHint" class="hint"></div>
+      </div>
+
+      <div class="actions">
+        <button id="btnOpen" class="act primary">打开 DSH</button>
+      </div>
+      <div id="footer" class="footer">—</div>
+      <div id="arrow" class="arrow"></div>
+    </div>
+
+    <!-- 明细面板：点气泡里的「明细 ›」展开 -->
+    <div id="detail" class="hidden">
+      <div class="detail-head">
+        <button id="btnDetailBack" class="link">‹ 返回</button>
+        <span class="detail-title">用量明细</span>
+        <span id="detailTurns" class="sub"></span>
+      </div>
+
+      <div class="sect-title">今日按模型</div>
+      <div id="modelList" class="model-list"></div>
+
+      <div class="sect-title">最近几轮</div>
+      <div id="eventList" class="event-list"></div>
+
+      <div class="sect-title">近 7 天</div>
+      <div id="weekChart" class="week"></div>
+
+      <div id="detailFoot" class="footer"></div>
+      <div id="detailArrow" class="arrow"></div>
+    </div>
+
+    <!-- 角色本体：四层结构，各管一种运动，互不打架 -->
+    <!--   whaleWrap 呼吸浮动 → whalePose 姿势 → whaleSlide 爬行位移 → canvas 小动作 -->
+    <div id="shadow"></div>
+    <div id="whaleWrap">
+      <div id="whalePose">
+        <div id="whaleSlide">
+          <canvas id="whale"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <!-- 角色台词：气泡收起时冒出来 -->
+    <div id="speech" class="hidden"></div>
+
+    <!-- 爱心层：摸头 / 双击时飘出来 -->
+    <div id="hearts"></div>
+
+    <!-- 气泡雨：互动时从脚下往上冒 -->
+    <div id="bubbles"></div>
+
+    <!-- 余额胶囊：唯一的「看详情」入口，点它才开面板 -->
+    <button id="chip" class="chip" title="点这里看详情（单击角色只是逗它）">
+      <span class="chip-coin">¥</span>
+      <b id="chipBalance">—</b>
+      <i id="chipCaret" class="chip-caret">▴</i>
+    </button>
+
+    <!-- 模型名手输（点「改」才出现） -->
+    <div id="modelEditor" class="hidden">
+      <input id="modelInput" type="text" spellcheck="false" placeholder="填 DSH 里能选到的模型名" />
+      <button id="modelOk" class="mini solid">确定</button>
+      <button id="modelCancel" class="mini">取消</button>
+    </div>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>

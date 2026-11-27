@@ -1,0 +1,32 @@
+{
+  "name": "dsh-whale-pet",
+  "productName": "DSH鲸鱼桌宠",
+  "version": "1.1.0",
+  "description": "DSH 鲸鱼桌宠：常驻桌面显示 DeepSeek 余额与今日用量，会站会趴会躺会爬，零 token 消耗",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "node scripts/build-portable.js",
+    "package": "node scripts/build-portable.js && node scripts/zip-dist.js"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek",
+    "desktop-pet",
+    "electron",
+    "balance"
+  ],
+  "author": "夏钊华",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cmbqz/dsh-whale-pet.git"
+  },
+  "bugs": {
+    "url": "https://github.com/cmbqz/dsh-whale-pet/issues"
+  },
+  "homepage": "https://github.com/cmbqz/dsh-whale-pet#readme",
+  "devDependencies": {
+    "electron": "^45.5.0"
+  }
+}

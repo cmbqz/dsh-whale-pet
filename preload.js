@@ -1,0 +1,35 @@
+/**
+ * 渲染进程与主进程之间的安全桥。
+ * 只暴露必要方法，不把 Node 能力直接交给页面。
+ */
+const { contextBridge, ipcRenderer } = require('electron')
+
+contextBridge.exposeInMainWorld('pet', {
+  // 数据
+  getData: () => ipcRenderer.invoke('data:get'),
+  onData: (cb) => ipcRenderer.on('data:update', (_e, data) => cb(data)),
+
+  // 配置
+  getConfig: () => ipcRenderer.invoke('config:get'),
+  setConfig: (patch) => ipcRenderer.invoke('config:set', patch),
+  onConfig: (cb) => ipcRenderer.on('config:changed', (_e, cfg) => cb(cfg)),
+
+  // 窗口行为
+  setIgnoreMouse: (ignore) => ipcRenderer.send('window:set-ignore-mouse', ignore),
+  setExpanded: (next) => ipcRenderer.send('window:set-expanded', next),
+  dragStart: () => ipcRenderer.send('drag:start'),
+  dragEnd: () => ipcRenderer.send('drag:end'),
+  onCollapse: (cb) => ipcRenderer.on('ui:collapse', () => cb()),
+  // 把面板实际高度报给主进程，窗口跟着长，气泡永远不被裁
+  setPanelHeight: (h) => ipcRenderer.send('ui:panel-height', h),
+  showMenu: () => ipcRenderer.send('ui:show-menu'),
+  onOpenPanel: (cb) => ipcRenderer.on('ui:open-panel', () => cb()),
+
+  // 唤起 Agent（target: 'dsh' | 'wb'）
+  openAgent: (target) => ipcRenderer.send('agent:open', target),
+
+  // DSH 设置（模型 / 推理档位）
+  getDshSettings: () => ipcRenderer.invoke('dsh:get-settings'),
+  setDshSettings: (patch) => ipcRenderer.invoke('dsh:set-settings', patch),
+  restoreDsh: () => ipcRenderer.invoke('dsh:restore')
+})
