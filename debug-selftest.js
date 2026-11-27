@@ -112,7 +112,7 @@ module.exports = async function runSelfTest(win, ctx) {
     })`)
     push('双击角色也不会打开面板', st.open === false, 'open=' + st.open)
     push('双击冒出爱心', st.hearts > beforeHearts, '爱心数 ' + beforeHearts + ' → ' + st.hearts)
-    push('双击触发旋转动作', /spin/.test(st.cls), 'class="' + st.cls + '"')
+    push('双击触发「连蹦两下」动作（不是原来那种硬转一圈）', /joy/.test(st.cls), 'class="' + st.cls + '"')
     await wait(900)
 
     // ── 5. 台词气泡完整在窗口内（历史 bug 回归）─────────
@@ -269,6 +269,61 @@ module.exports = async function runSelfTest(win, ctx) {
     await exec(`window.__petSetState('stand')`)
     await wait(600)
 
+    // ── 11b. 新增行为：睡觉 / 逐帧运动 / 真的走起来 ──────
+    await exec(`window.__petSetState('sleep')`)
+    await wait(1400)
+    const sleepSt = await exec(`({
+      state: window.__petState().state,
+      z: document.getElementById('zzz').children.length,
+      cls: document.getElementById('whaleWrap').className
+    })`)
+    push('会趴着睡着并冒出 Zzz', sleepSt.state === 'sleep' && sleepSt.z > 0, 'z=' + sleepSt.z + ' cls="' + sleepSt.cls + '"')
+    await exec(`window.__petSetState('stand')`)
+    await wait(700)
+
+    // 呼吸/重心是真在动：两次采样 transform 必须不同
+    const motion = await exec(`new Promise((res) => {
+      const a = document.getElementById('whalePose').style.transform
+      setTimeout(() => res({ a: a, b: document.getElementById('whalePose').style.transform }), 320)
+    })`)
+    push('身体逐帧在动（呼吸/重心），不是静态贴图', motion.a !== motion.b,
+      '两帧差 ' + (motion.a === motion.b ? '0（有问题）' : '正常'))
+
+    // 爬 = 窗口真的在桌面上挪，不是原地抖
+    const posBefore = win.getBounds()
+    await exec(`window.__petSetState('crawl')`)
+    await wait(2400)
+    const posAfter = win.getBounds()
+    await exec(`window.pet.walkStop(); window.__petSetState('stand')`)
+    await wait(300)
+    push('爬行时窗口真的在桌面上移动（跨屏滑动）', Math.abs(posAfter.x - posBefore.x) > 8,
+      'x ' + posBefore.x + ' → ' + posAfter.x)
+
+    // ── 11c. WorkBuddy 档位：显示积分，不冒充 DeepSeek 余额 ──
+    await exec(`window.pet.setConfig({ target: 'wb' })`)
+    await wait(900)
+    const wb = await exec(`({
+      unit: window.__petUnit(),
+      label: document.getElementById('lblBalance').textContent,
+      coin: document.querySelector('.chip-coin').textContent,
+      chip: document.getElementById('chipBalance').textContent,
+      manualRow: !document.getElementById('wbRow').classList.contains('hidden')
+    })`)
+    push('切到 WorkBuddy 后单位变成「积分」', wb.label === '积分' && wb.coin === '分', 'label=' + wb.label + ' coin=' + wb.coin)
+    push('切到 WorkBuddy 后不再显示 DeepSeek 的 ¥ 余额', wb.chip.indexOf('¥') < 0, '胶囊=' + wb.chip)
+    push('读不到官方积分时露出「手填」入口', wb.manualRow === true, 'manualRow=' + wb.manualRow)
+
+    await exec(`window.pet.setConfig({ target: 'wb', wbCredits: 1234, wbCreditsAt: Date.now() })`)
+    await wait(900)
+    const wbManual = await exec(`({ bal: document.getElementById('balance').textContent, foot: document.getElementById('footer').textContent })`)
+    push('手填的积分能立刻显示出来', wbManual.bal.replace(/\s/g, '') === '1234', '显示=' + wbManual.bal)
+    push('页脚标明是手填的数据来源', /手动/.test(wbManual.foot), wbManual.foot)
+
+    await exec(`window.pet.setConfig({ target: 'dsh' })`)
+    await wait(1000)
+    const backDsh = await exec(`({ label: document.getElementById('lblBalance').textContent, bal: document.getElementById('balance').textContent })`)
+    push('切回 DSH 恢复 ¥ 余额', backDsh.label === '余额' && /¥/.test(backDsh.bal), backDsh.label + ' ' + backDsh.bal)
+
     // ── 12. 音效与气泡雨 ──────────────────────────────
     const sndOk = await exec(`window.__petSoundAll()`)
     push('八种合成音效都能播放不报错', sndOk === true, String(sndOk))
@@ -285,6 +340,20 @@ module.exports = async function runSelfTest(win, ctx) {
       bBig.width + 'x' + bBig.height + ' 期望 ' + Math.round(262 * 1.2) + 'x' + Math.round(340 * 1.2))
     const tf = await exec(`getComputedStyle(document.getElementById('stage')).transform`)
     push('缩放已应用到舞台', tf !== 'none', 'transform=' + tf)
+
+    // 面板滑杆能不能无级调（不是只有几档预设）
+    await exec(`(() => {
+      const r = document.getElementById('sizeRange')
+      r.value = '150'
+      r.dispatchEvent(new Event('input'))
+      return true
+    })()`)
+    await wait(700)
+    const bSlider = win.getBounds()
+    push('面板滑杆可无级改大小（拖到 150%）', near(bSlider.width, Math.round(262 * 1.5)),
+      bSlider.width + ' 期望 ' + Math.round(262 * 1.5))
+    const sliderVal = await exec(`document.getElementById('sizeVal').textContent`)
+    push('滑杆旁边实时显示百分比', sliderVal === '150%', sliderVal)
 
     await exec(`window.pet.setConfig({ scale: ${scale} })`)
     await wait(700)

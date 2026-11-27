@@ -61,7 +61,11 @@ const DEFAULT_CONFIG = {
   target: 'dsh',           // 默认连哪个 Agent：dsh | wb
   sound: true,             // 点击/展开的音效（本地合成，不联网）
   say: true,               // 角色会不会冒出小台词
-  scale: 1                 // 角色大小（0.7 ~ 1.6，窗口按同一比例缩放）
+  scale: 1,                // 角色大小（0.55 ~ 2.0 连续可调，窗口按同一比例缩放）
+  roam: true,              // 允许它自己在桌面底部走动（是真的在移动窗口，不是原地抖动）
+  wbCredits: null,         // WorkBuddy 积分：官方没有开放余额接口，读不到时由用户手填
+  wbCreditsAt: 0,          // 手填时间
+  petName: '小鲸鱼'
 }
 
 let config = { ...DEFAULT_CONFIG }
@@ -312,13 +316,147 @@ async function fetchBalanceFromApi() {
   }
 }
 
+// ── WorkBuddy 积分 ──────────────────────────────────────────
+/**
+ * 现实情况（必须说清楚，不能编数）：
+ *   WorkBuddy 没有开放「查积分余额」的公开接口。客户端自己走的是内部计量网关，
+ *   本机会话里的 accessToken 直接拿去调会被网关 401 挡回来（我实测过）。
+ * 所以这里做两件事：
+ *   1. 仍然尝试用本机会话去请求积分摘要，能通就显示真实数字（将来接口放开就自动生效）；
+ *   2. 通不了就用手填的积分，并在界面上明确标注「手动」，绝不拿 DeepSeek 的钱冒充积分。
+ * 全部数据只来自本机，绝不上传：别人下载这个程序，看到的是他自己机器上的数。
+ */
+const WB_SESSION_CANDIDATES = [
+  path.join(process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local'),
+    'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info'),
+  path.join(HOME, 'Library', 'Application Support', 'CodeBuddyExtension', 'Data', 'Public', 'auth', 'workbuddy-desktop.info')
+]
+const WB_CREDIT_ENDPOINTS = [
+  'https://www.workbuddy.cn/v2/billing/meter/get-user-resource-summary',
+  'https://copilot.tencent.com/v2/billing/meter/get-user-resource-summary'
+]
+
+function readWorkBuddySession() {
+  const file = WB_SESSION_CANDIDATES.find((p) => { try { return fs.existsSync(p) } catch { return false } })
+  if (!file) return null
+  try {
+    const s = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const auth = s.auth || {}
+    const acc = s.account || {}
+    if (!auth.accessToken || !acc.uid) return null
+    return { token: auth.accessToken, uid: acc.uid, domain: auth.domain || '', enterpriseId: acc.enterpriseId || '' }
+  } catch { return null }
+}
+
+/** 从各种可能的返回结构里把「剩余积分」抠出来，抠不到就返回 null */
+function pickCreditNumber(obj) {
+  if (!obj || typeof obj !== 'object') return null
+  const keys = ['remainCredit', 'remain_credit', 'remainPoints', 'creditBalance', 'credit_balance',
+    'totalCredit', 'total_credit', 'balance', 'remain', 'available', 'availableCredit', 'credit']
+  for (const k of keys) {
+    const v = obj[k]
+    if (typeof v === 'number' && isFinite(v)) return v
+    if (typeof v === 'string' && v.trim() !== '' && isFinite(Number(v))) return Number(v)
+  }
+  return null
+}
+
+async function fetchWorkBuddyCredits() {
+  const s = readWorkBuddySession()
+  if (!s) return { error: '这台机器上没找到 WorkBuddy 登录信息' }
+  const headers = {
+    accept: 'application/json',
+    'content-type': 'application/json',
+    authorization: 'Bearer ' + s.token,
+    'x-user-id': s.uid,
+    'x-product': 'WorkBuddy',
+    'x-product-code': 'workbuddy',
+    'x-source': 'workbuddy'
+  }
+  if (s.domain) headers['x-domain'] = s.domain
+  if (s.enterpriseId) {
+    headers['x-enterprise-id'] = s.enterpriseId
+    headers['x-tenant-id'] = s.enterpriseId
+  }
+
+  for (const url of WB_CREDIT_ENDPOINTS) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: '{}',
+        signal: AbortSignal.timeout(9000)
+      })
+      if (!res.ok) continue
+      const body = await res.json().catch(() => null)
+      if (!body) continue
+      const bag = body.data || body.result || body
+      let n = pickCreditNumber(bag)
+      if (n === null && Array.isArray(bag.packages)) {
+        n = bag.packages.reduce((sum, p) => sum + (pickCreditNumber(p) || 0), 0)
+      }
+      if (typeof n === 'number' && isFinite(n)) {
+        return { balance: n, source: 'account', at: Date.now() }
+      }
+    } catch { /* 换下一个端点 */ }
+  }
+  return { error: 'WorkBuddy 积分接口没对外开放（客户端内部网关要额外签名）' }
+}
+
+async function getWorkBuddySnapshot() {
+  const out = {
+    target: 'wb',
+    unit: 'credit',
+    balance: null,
+    todayUsage: null,
+    source: 'none',
+    lowBalanceWarn: config.lowBalanceWarn,
+    dailyBudget: config.dailyBudget,
+    hasApiKey: false,
+    peak: false,
+    updatedAt: new Date().toISOString(),
+    week: [],
+    todayByModel: [],
+    recentEvents: [],
+    turnCount: 0,
+    lastTurn: null
+  }
+
+  const live = await fetchWorkBuddyCredits()
+  if (live && typeof live.balance === 'number') {
+    out.balance = live.balance
+    out.source = 'account'
+    out.ageSec = 0
+    out.stale = false
+    return out
+  }
+
+  const manual = Number(config.wbCredits)
+  if (isFinite(manual) && config.wbCredits !== null && config.wbCredits !== '') {
+    out.balance = manual
+    out.source = 'manual'
+    out.ageSec = config.wbCreditsAt ? Math.max(0, Math.floor((Date.now() - config.wbCreditsAt) / 1000)) : null
+    out.stale = false
+    out.note = '手动填写的积分'
+    return out
+  }
+
+  out.error = 'WorkBuddy 积分没有开放接口，点「填」手动记一下当前积分'
+  out.source = 'none'
+  return out
+}
+
 async function getSnapshot() {
+  if (config.target === 'wb') return getWorkBuddySnapshot()
+
   const ledger = readLedger()
   const direct = await fetchBalanceByAccountToken()
 
   const out = {
     ...ledger,
     ...pricingState(),
+    target: 'dsh',
+    unit: 'cny',
     hasApiKey: !!config.apiKey,
     lowBalanceWarn: config.lowBalanceWarn,
     dailyBudget: config.dailyBudget,
@@ -376,9 +514,10 @@ function defaultAnchor() {
 
 let panelContentH = 0        // 渲染层量出来的气泡实际高度（未缩放）
 
+/** 缩放系数：连续可调，55% ~ 200% */
 function scaleFactor() {
   const k = Number(config.scale)
-  return (isFinite(k) && k >= 0.6 && k <= 1.8) ? k : 1
+  return (isFinite(k) && k >= 0.55 && k <= 2.0) ? k : 1
 }
 
 /** 当前该用多大的窗口。两档尺寸都乘同一个缩放系数。 */
@@ -579,14 +718,81 @@ ipcMain.on('drag:end', () => {
   applyBounds(expanded)       // 立刻贴过去，别等下次拖动
 })
 
+// ── 走动：真的把窗口沿桌面底部挪过去 ──────────────────────
+/**
+ * 为什么要在主进程做：
+ *   渲染层只能在自己那个 262×340 的小窗口里动，怎么动都出不了窗口。
+ *   要让它「无聊了在屏幕上滑一段」，必须移动窗口本身。
+ * 所以渲染层只负责发「往哪走、走多久」，位置动画放这里做，16ms 一帧。
+ * 边界：不走出当前显示器工作区；面板展开时不走；用户一拖就停。
+ */
+let walkTimer = null
+
+function walkStop(persist) {
+  if (walkTimer) { clearInterval(walkTimer); walkTimer = null }
+  if (persist !== false && win && !win.isDestroyed()) {
+    const b = win.getBounds()
+    config.ax = b.x + b.width
+    config.ay = b.y + b.height
+    saveConfig()
+  }
+}
+
+function walkStart(dir, ms) {
+  if (!win || win.isDestroyed()) return
+  if (expanded) return                      // 面板开着别乱跑，会跟气泡抢位置
+  if (walkTimer) return
+  const d = dir >= 0 ? 1 : -1
+  const step = 2.1 * scaleFactor()
+  const until = Date.now() + Math.max(200, Math.min(12000, Number(ms) || 2000))
+  walkTimer = setInterval(() => {
+    if (!win || win.isDestroyed() || expanded) { walkStop(); return }
+    const b = win.getBounds()
+    const display = screen.getDisplayNearestPoint({ x: b.x + Math.round(b.width / 2), y: b.y + Math.round(b.height / 2) })
+    const wa = display.workArea
+    // 允许角色身体探出屏幕一点点，但不能整个窗口走出去
+    const minX = wa.x - Math.round(b.width * 0.30)
+    const maxX = wa.x + wa.width - Math.round(b.width * 0.70)
+    let nx = b.x + d * step
+    if (nx <= minX || nx >= maxX) {
+      nx = Math.max(minX, Math.min(maxX, nx))
+      win.setPosition(Math.round(nx), b.y)
+      walkStop()
+      try { win.webContents.send('pet:walk-end', { edge: true }) } catch { /* 忽略 */ }
+      return
+    }
+    win.setPosition(Math.round(nx), b.y)
+    if (Date.now() > until) {
+      walkStop()
+      try { win.webContents.send('pet:walk-end', { edge: false }) } catch { /* 忽略 */ }
+    }
+  }, 16)
+}
+
+ipcMain.on('pet:walk', (_e, payload) => {
+  const dir = payload && typeof payload === 'object' ? payload.dir : payload
+  const ms = payload && typeof payload === 'object' ? payload.ms : 2000
+  walkStart(Number(dir) || 1, ms)
+})
+ipcMain.on('pet:walk-stop', () => walkStop())
+
 // ── 数据 IPC ────────────────────────────────────────────────
 ipcMain.handle('data:get', async () => getSnapshot())
 ipcMain.handle('config:get', () => ({ ...config }))
-ipcMain.handle('config:set', (_e, patch) => {
+ipcMain.handle('config:set', async (_e, patch) => {
   // 走 updateConfig：存盘 + 刷新托盘 + 通知界面 + 按新尺寸重排窗口
   updateConfig(patch)
+  // 换连接目标 / 改手填积分 → 立刻重新取一次数，别让面板挂着上一家的旧数字
+  if (patch && ('target' in patch || 'wbCredits' in patch || 'wbCreditsAt' in patch)) {
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.send('data:update', await getSnapshot()) } catch { /* 忽略 */ }
+    }
+  }
   return { ...config }
 })
+
+// 让界面主动要一次最新快照（切目标、点刷新都用它）
+ipcMain.handle('data:refresh', async () => getSnapshot())
 
 // ── 唤起 Agent ──────────────────────────────────────────────
 function launch(exe, label) {
@@ -707,6 +913,28 @@ function setAutoLaunch(on) {
 }
 
 // ── 角色上的右键快捷菜单 ────────────────────────────────────
+/** 缩放：右键菜单里能一格一格按，也能点开面板拖滑杆 */
+function nudgeScale(delta) {
+  const cur = scaleFactor()
+  const next = Math.max(0.55, Math.min(2.0, Math.round((cur + delta) * 100) / 100))
+  updateConfig({ scale: next })
+}
+
+function sizeSubmenu() {
+  const cur = Math.round(scaleFactor() * 100)
+  return [
+    { label: '放大一点  ＋5%', click: () => nudgeScale(0.05) },
+    { label: '缩小一点  －5%', click: () => nudgeScale(-0.05) },
+    { type: 'separator' },
+    ...[0.7, 0.85, 1, 1.2, 1.45, 1.75].map((v) => ({
+      label: Math.round(v * 100) + '%' + (Math.abs(scaleFactor() - v) < 0.01 ? '   ✓' : ''),
+      click: () => updateConfig({ scale: v })
+    })),
+    { type: 'separator' },
+    { label: '当前 ' + cur + '%（面板里可无级拖动）', enabled: false }
+  ]
+}
+
 function buildQuickMenu() {
   const send = (ch, payload) => {
     if (win && !win.isDestroyed()) { try { win.webContents.send(ch, payload) } catch { /* 忽略 */ } }
@@ -717,38 +945,39 @@ function buildQuickMenu() {
     { label: '打开 DeepSeek Harness', click: () => launch(DSH_EXE, 'DeepSeek Harness') },
     { label: '打开 WorkBuddy', click: () => launch(WORKBUDDY_EXE, 'WorkBuddy') },
     { type: 'separator' },
-    {
-      label: '角色大小',
-      submenu: [0.7, 0.85, 1, 1.2, 1.45].map((v) => ({
-        label: Math.round(v * 100) + '%' + (Math.abs(scaleFactor() - v) < 0.01 ? '   ✓' : ''),
-        click: () => updateConfig({ scale: v })
-      }))
-    },
+    { label: '角色大小（当前 ' + Math.round(scaleFactor() * 100) + '%）', submenu: sizeSubmenu() },
+    { label: '让它在屏幕上走动', type: 'checkbox', checked: config.roam !== false, click: (i) => updateConfig({ roam: i.checked }) },
     { label: '立即刷新', click: async () => {
       if (!win || win.isDestroyed()) return
       const snap = await getSnapshot()
       send('data:update', snap)
     } },
     { type: 'separator' },
-    { label: '操作说明', click: () => {
-      dialog.showMessageBox({
-        type: 'info',
-        message: '桌宠怎么玩',
-        detail: [
-          '点左下角「¥ 胶囊」：打开/收起信息面板（唯一入口）',
-          '单击角色：逗它一下（压扁/跳/摇/打滚/爬，随机）',
-          '双击角色：转一圈 + 冒爱心',
-          '按住头顶 0.7 秒：摸头',
-          '按住身体 0.9 秒：趴下 / 躺下',
-          '拖动：移动位置，松手自动贴边',
-          '右键角色：这个菜单',
-          '托盘右键：大小、提醒阈值、音效、台词、开机自启'
-        ].join('\n')
-      })
-    } },
+    { label: '操作说明', click: () => showHelp() },
     { label: '隐藏桌宠', click: () => { if (win) win.hide() } },
     { label: '退出', click: () => { app.isQuitting = true; app.quit() } }
   ])
+}
+
+function showHelp() {
+  dialog.showMessageBox({
+    type: 'info',
+    message: '桌宠怎么玩',
+    detail: [
+      '点「¥ 胶囊」：打开/收起信息面板（唯一的数据入口）',
+      '单击角色：逗它一下（看它此刻心情，随机一个反应）',
+      '双击角色：连着蹦两下、撒爱心',
+      '按住头顶 0.7 秒：摸头',
+      '按住身体 0.9 秒：趴下 / 起来',
+      '拖动：拎着走，松手会「落地」弹一下',
+      'Ctrl + 滚轮（在角色上）：直接缩放',
+      '右键角色：快捷菜单（大小、走动、开程序）',
+      '托盘右键：推理档位、提醒阈值、音效、开机自启',
+      '',
+      '它会自己有事做：累了趴下、困了睡（冒 Zzz）、',
+      '无聊了在桌面底部走来走去、偶尔伸个懒腰。'
+    ].join('\n')
+  })
 }
 
 // ── 托盘 ────────────────────────────────────────────────────
@@ -788,10 +1017,13 @@ function buildTrayMenu() {
     },
     {
       label: '角色大小（当前 ' + Math.round(scaleFactor() * 100) + '%）',
-      submenu: [0.7, 0.85, 1, 1.2, 1.45].map((v) => ({
-        label: Math.round(v * 100) + '%' + (Math.abs(scaleFactor() - v) < 0.01 ? '   ✓' : ''),
-        click: () => updateConfig({ scale: v })
-      }))
+      submenu: sizeSubmenu()
+    },
+    {
+      label: '让它自己在屏幕上走动',
+      type: 'checkbox',
+      checked: config.roam !== false,
+      click: (item) => updateConfig({ roam: item.checked })
     },
     {
       label: '提醒设置',
@@ -834,22 +1066,7 @@ function buildTrayMenu() {
     { type: 'separator' },
     {
       label: '操作说明',
-      click: () => {
-        dialog.showMessageBox({
-          type: 'info',
-          message: '桌宠怎么玩',
-          detail: [
-            '点左下角的「¥ 胶囊」：打开/收起信息面板（唯一入口）',
-            '单击角色：逗它一下（压扁/跳/摇/打滚/爬，随机）',
-            '双击角色：转一圈 + 冒爱心',
-            '按住头顶 0.7 秒：摸头（会害羞）',
-            '按住身体 0.9 秒：趴下 / 躺下',
-            '拖动：移动位置，松手自动贴边',
-            '右键角色：快捷菜单（看明细、开程序、改大小）',
-            '托盘右键：角色大小、提醒阈值、音效、台词、开机自启'
-          ].join('\n')
-        })
-      }
+      click: () => showHelp()
     },
     { label: '显示/隐藏桌宠', click: () => { if (win) win.isVisible() ? win.hide() : win.show() } },
     { label: '退出', click: () => { app.isQuitting = true; app.quit() } }

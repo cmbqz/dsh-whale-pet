@@ -49,6 +49,15 @@ const elBudgetText = document.getElementById('budgetText')
 
 const chip = document.getElementById('chip')
 const chipBalance = document.getElementById('chipBalance')
+const chipCoin = document.querySelector('.chip-coin')
+
+const sizeRange = document.getElementById('sizeRange')
+const sizeVal = document.getElementById('sizeVal')
+const sizeBtns = document.getElementById('sizeBtns')
+const zzz = document.getElementById('zzz')
+const wbRow = document.getElementById('wbRow')
+const wbCredits = document.getElementById('wbCredits')
+const lblBalance = document.getElementById('lblBalance')
 
 const segAgent = document.getElementById('segAgent')
 const segEffort = document.getElementById('segEffort')
@@ -237,9 +246,25 @@ function cutoutWhiteBackground(img) {
 
 let curScale = 1
 
-/** 等比完整放进画布（contain），贴着底边站 */
-function drawWhale(source) {
-  // 角色整体被 scale 放大时，画布也要按同一比例提高分辨率，否则会被拉糊
+// ── 精灵与逐帧形变 ──────────────────────────────────────
+/**
+ * 为什么不用 CSS transform 整张图转：
+ *   整张图旋转 = 一张纸在桌上转圈，谁看都是「贴图」。
+ *   真实生物动起来是「分段形变」：脚底钉住、腰先弯、胸口先起、头慢半拍跟上。
+ * 所以这里把角色贴图切成 24 条横带，按「弯曲曲线 + 呼吸波 + 滞后」逐条错位再画。
+ * 好处：同样一张素材，能做出弯、压、颤、呼吸，而不只是刚性旋转。
+ * 成本：一帧 24 次 drawImage，30fps 下约 720 次/秒，CPU 占用很低。
+ */
+const STRIPS = 24
+let sprite = null          // 已按目标分辨率缩放好的贴图，逐帧只做切片拷贝
+let spriteW = 0
+let spriteH = 0
+let spriteOX = 0           // 贴图在画布里的左上角（设备像素）
+let spriteOY = 0
+let slackX = 0             // 左右各留多少空可以弯，弯过头会撞到画布边缘
+
+function buildSprite() {
+  if (!cutSource) return
   const dpr = (window.devicePixelRatio || 1) * curScale
   const cssW = canvas.clientWidth || 174
   const cssH = canvas.clientHeight || 240
@@ -247,18 +272,58 @@ function drawWhale(source) {
   canvas.height = Math.round(cssH * dpr)
   const W = canvas.width
   const H = canvas.height
-  ctx.clearRect(0, 0, W, H)
 
-  const sw = source.width
-  const sh = source.height
-  const scale = Math.min(W / sw, H / sh)
-  const dw = sw * scale
-  const dh = sh * scale
-  ctx.imageSmoothingQuality = 'high'
-  ctx.drawImage(source, (W - dw) / 2, H - dh, dw, dh)
+  const sw = cutSource.width
+  const sh = cutSource.height
+  const k = Math.min(W / sw, H / sh)
+  const dw = Math.max(1, Math.round(sw * k))
+  const dh = Math.max(1, Math.round(sh * k))
+
+  sprite = document.createElement('canvas')
+  sprite.width = dw
+  sprite.height = dh
+  const sctx = sprite.getContext('2d')
+  sctx.imageSmoothingQuality = 'high'
+  sctx.drawImage(cutSource, 0, 0, dw, dh)
+
+  spriteW = dw
+  spriteH = dh
+  spriteOX = Math.round((W - dw) / 2)
+  spriteOY = H - dh
+  slackX = Math.max(0, (W - dw) / 2)
 }
 
-let cutSource = null        // 抠好的图，缩放变化时要按新分辨率重画
+/** 按当前 bend（弯）/ breath（呼吸）把身体分段画出来 */
+function renderBody(bendPx, breathPx) {
+  if (!sprite) return
+  const W = canvas.width
+  const H = canvas.height
+  ctx.clearRect(0, 0, W, H)
+
+  const sh = spriteH / STRIPS
+  const overlap = Math.ceil(sh * 0.22) + 1
+  const bendLimit = Math.max(2, slackX * 0.92)
+
+  for (let i = 0; i < STRIPS; i++) {
+    const t = i / (STRIPS - 1)              // 0 = 头顶，1 = 脚底
+    // 弯曲：脚底完全不动，越往上偏得越多（1-t 的 1.8 次方 ≈ 从腰开始弯）
+    const w = Math.pow(1 - t, 1.8)
+    const dx = Math.max(-bendLimit, Math.min(bendLimit, bendPx * w))
+    // 呼吸：胸口起伏最大，脚底纹丝不动
+    const dy = breathPx * (1 - t) * (0.35 + 0.65 * Math.sin(Math.PI * (1 - t)))
+
+    const sy = i * sh
+    const sh2 = Math.min(sh + overlap, spriteH - sy)
+    if (sh2 <= 0) continue
+    ctx.drawImage(
+      sprite,
+      0, sy, spriteW, sh2,
+      spriteOX + dx, spriteOY + sy + dy, spriteW, sh2
+    )
+  }
+}
+
+let cutSource = null        // 抠好的图，缩放变化时要按新分辨率重做精灵
 
 const img = new Image()
 img.onload = () => {
@@ -268,7 +333,8 @@ img.onload = () => {
     console.warn('抠图失败，改用原图：', err)
     cutSource = img
   }
-  drawWhale(cutSource)
+  buildSprite()
+  renderBody(0, 0)
 }
 img.onerror = () => console.error('角色素材加载失败')
 img.src = '../assets/whale-full.png'
@@ -280,11 +346,19 @@ const STAGE_BASE_H = 340      // 与主进程 PET_H 一致
 
 /** 应用角色大小：整块舞台按比例缩放，锚点固定在右下角 */
 function applyScale(k) {
-  const next = (isFinite(k) && k >= 0.6 && k <= 1.8) ? k : 1
+  const next = (isFinite(k) && k >= 0.55 && k <= 2.0) ? k : 1
   const changed = Math.abs(next - curScale) > 0.001
   curScale = next
   stage.style.transform = next === 1 ? '' : 'scale(' + next + ')'
-  if (changed && cutSource) drawWhale(cutSource)   // 按新分辨率重画，放大不糊
+  if (changed && cutSource) { buildSprite(); renderBody(BEND_V, BREATH_V) }
+  syncSizeUI()
+}
+
+/** 把当前大小同步到面板滑杆、百分比、以及滑杆的填充比例 */
+function syncSizeUI() {
+  const pct = Math.round(curScale * 100)
+  if (sizeRange && document.activeElement !== sizeRange) sizeRange.value = String(pct)
+  if (sizeVal) sizeVal.textContent = pct + '%'
 }
 
 /** 舞台高度跟着气泡实际高度走：气泡永不被窗口裁掉一半 */
@@ -393,41 +467,75 @@ function say(kind) {
   showSpeech(fill(pick(pool)), kind === 'low' || kind === 'peak' ? 'warn' : kind === 'pat' || kind === 'happy' ? 'love' : '')
 }
 
-// ── 姿势与行为状态机 ────────────────────────────────────
-// 角色只有一张图，所以姿势全部靠 transform 摆出来，再交给 transition 平滑过渡；
-// 「爬」另外用位移层做动画，让它真的在地面挪动，而不是原地摆个姿势。
-// 状态之间带停留时长和转移倾向，看起来才像有脾气，而不是随机贴一张图。
+// ── 动作引擎：弹簧 + 参数时间轴 ──────────────────────────
+/**
+ * 以前是「姿势 A → 姿势 B」一次性换一个 transform，配 0.62s 的 transition。
+ * 那是插值，不是运动：没有预备动作、没有惯性、落地不沉、起身不费劲，
+ * 看起来就是一张纸在转。
+ *
+ * 现在把身体状态拆成 7 个连续量：
+ *   lean   前倾/侧倒角度      sink  离地高度（负=腾空）
+ *   sqX/sqY 横向/纵向挤压      bend  脊柱弯曲量
+ *   spin   整体转过的角度（一次动作回零）  shiftX 水平偏移
+ * 每个量有自己的刚度与阻尼，用弹簧去追目标值：
+ *   - 刚性小的（bend、lean）慢半拍 → 头先不动、腰先弯，就是「次级运动」
+ *   - 阻尼略低 → 落下去会过冲再回弹，有重量感
+ * 还有一条环境层：呼吸与重心转移是三条不同周期的正弦叠出来的，
+ * 永不正正好重复，所以看不出「循环动画」的机械感。
+ */
 const POSES = {
-  stand:  'translate(0, 0) rotate(0deg) scale(1)',
-  prone:  'translate(-56px, -30px) rotate(78deg) scale(0.60)',
-  supine: 'translate(58px, -30px) rotate(-82deg) scale(0.59)',
-  crawl:  'translate(0, 4px) rotate(-20deg) scale(0.95)'
+  stand:   { lean: 0,   sink: 0,  sqX: 1,    sqY: 1,    bend: 0,   shiftX: 0 },
+  stretch: { lean: -2,  sink: -9, sqX: 0.95, sqY: 1.08, bend: -10, shiftX: 0 },
+  prone:   { lean: -17, sink: 2,  sqX: 1.10, sqY: 0.70, bend: 7,   shiftX: 0 },
+  supine:  { lean: -86, sink: -84, sqX: 1.00, sqY: 0.88, bend: -3,  shiftX: 84 },
+  sleep:   { lean: -13, sink: 3,  sqX: 1.12, sqY: 0.66, bend: 9,   shiftX: 0 },
+  crawl:   { lean: 10,  sink: 1,  sqX: 1.05, sqY: 0.90, bend: 8,   shiftX: 0 }
 }
+
+// 当前值 / 速度 / 目标
+const P = { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, spin: 0, shiftX: 0 }
+const V = { lean: 0, sink: 0, sqX: 0, sqY: 0, bend: 0, spin: 0, shiftX: 0 }
+const T = { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, spin: 0, shiftX: 0 }
+
+// 每个参数的弹簧手感：k 越大越快，c 越小越弹
+const SPRING = {
+  lean:   { k: 78,  c: 12.5 },
+  sink:   { k: 120, c: 13 },
+  sqX:    { k: 150, c: 15 },
+  sqY:    { k: 150, c: 15 },
+  bend:   { k: 60,  c: 11 },     // 最软：腰弯得慢，头跟着晃
+  shiftX: { k: 70,  c: 12 }
+}
+
+let BEND_V = 0        // 上一帧画到画布上的弯曲值（缩放重绘时沿用，避免闪一下）
+let BREATH_V = 0
 
 // 每个状态：停留多久（秒区间）、下一步可能去哪（带权重）
 const BEHAVIOR = {
-  stand:  { dwell: [9, 20],  next: [['prone', 3], ['crawl', 3], ['supine', 1], ['stand', 2]] },
-  prone:  { dwell: [10, 22], next: [['supine', 3], ['stand', 3], ['crawl', 2]] },
-  supine: { dwell: [8, 18],  next: [['stand', 4], ['prone', 2]] },
-  crawl:  { dwell: [7, 14],  next: [['stand', 3], ['prone', 3], ['crawl', 1]] }
+  stand:   { dwell: [7, 16],   next: [['prone', 3], ['crawl', 4], ['stretch', 2], ['supine', 1], ['stand', 2]] },
+  stretch: { dwell: [2.1, 2.9], next: [['stand', 4], ['prone', 2]] },
+  prone:   { dwell: [10, 22],  next: [['sleep', 4], ['stand', 3], ['crawl', 2]] },
+  supine:  { dwell: [8, 16],   next: [['sleep', 3], ['stand', 3], ['prone', 2]] },
+  sleep:   { dwell: [45, 110], next: [['prone', 2], ['stand', 5]] },
+  crawl:   { dwell: [5, 9],    next: [['stand', 3], ['prone', 2], ['crawl', 1]] }
 }
 
 // 换姿势时说的话：把「为什么换」讲出来，人才觉得它是活的
 const STATE_LINES = {
-  stand:  ['站会儿', '起来活动一下', '嗯…还是站着吧', '站在这儿看你'],
-  prone:  ['累了，趴一下', '地面凉凉的，趴会儿', '不想站了', '趴一下就好'],
-  supine: ['翻个身躺平', '躺一下，就一下', '仰着比较舒服', '躺够了再起来'],
-  crawl:  ['无聊，爬两圈', '挪个位置', '到处看看', '活动活动手脚']
+  stand:   ['站会儿', '起来活动一下', '嗯…还是站着吧', '站在这儿看你'],
+  stretch: ['伸个懒腰…', '坐久了，拉一下', '啊——舒服'],
+  prone:   ['累了，趴一下', '地面凉凉的，趴会儿', '不想站了', '趴一下就好'],
+  supine:  ['翻个身躺平', '躺一下，就一下', '仰着比较舒服'],
+  sleep:   ['我眯一会儿…', '困了，睡一下', 'Zzz…'],
+  crawl:   ['无聊，爬两圈', '挪个位置', '到处看看', '活动活动手脚']
 }
 
 let curState = null
 let stateTimer = null
-
-function setPose(name) {
-  whalePose.style.transform = POSES[name] || POSES.stand
-  whaleSlide.classList.toggle('crawl', name === 'crawl')
-  shadow.className = name === 'stand' ? '' : name
-}
+let clock = 0
+let ph1 = Math.random() * 6.28
+let ph2 = Math.random() * 6.28
+let ph3 = Math.random() * 6.28
 
 function weightedNext(pairs) {
   const total = pairs.reduce((sum, p) => sum + p[1], 0)
@@ -446,7 +554,14 @@ function scheduleNext() {
   stateTimer = setTimeout(() => {
     // 面板开着、或者刚被摸过，就先安分待着，别在你看数据的时候满地爬
     if (bubbleOpen || Date.now() - lastInteractAt < 6000) { scheduleNext(); return }
-    enterState(weightedNext(b.next), true)
+    let next = weightedNext(b.next)
+    // 余额见底的时候没什么精神：少爬少伸懒腰，多趴多睡
+    const low = lastSnapshot && typeof lastSnapshot.balance === 'number' &&
+      typeof lastSnapshot.lowBalanceWarn === 'number' &&
+      lastSnapshot.balance <= lastSnapshot.lowBalanceWarn
+    if (low && (next === 'crawl' || next === 'stretch') && Math.random() < 0.6) next = 'prone'
+    // 在屏幕上走太远会跑出视野，隔一段时间自己走回来
+    enterState(next, true)
   }, (lo + Math.random() * (hi - lo)) * 1000)
 }
 
@@ -457,9 +572,20 @@ function enterState(name, withLine) {
   curState = name
   setPose(name)
 
-  if (name === 'prone' || name === 'supine') sound.plop()
-  else if (name === 'crawl') sound.crawl()
+  // 爬行 = 真的让窗口在桌面上挪，不是原地抖
+  if (name === 'crawl') {
+    const dir = Math.random() < 0.5 ? -1 : 1
+    if (cfg.roam !== false && !bubbleOpen) window.pet.walk(dir, 1200 + Math.random() * 2400)
+    sound.crawl()
+  } else if (from === 'crawl') {
+    window.pet.walkStop()
+  }
+
+  if (name === 'prone' || name === 'supine' || name === 'sleep') sound.plop()
   else if (name === 'stand' && from && from !== 'stand') { sound.wake(); playAccent('wake') }
+
+  if (name === 'sleep') startZzz()
+  else stopZzz()
 
   if (withLine && from !== name && cfg.say) {
     lastSayAt = 0                     // 换姿势的理由不该被 8 秒节流吞掉
@@ -468,21 +594,205 @@ function enterState(name, withLine) {
   scheduleNext()
 }
 
-// ── 小动作（不改姿势，只在原地抖一下）─────────────────
-const ACCENTS = ['squish', 'hop', 'spin', 'sway', 'roll', 'wake']
-const ACCENT_MS = { squish: 320, hop: 560, spin: 800, sway: 1160, roll: 1280, wake: 520 }
+/** 把目标姿势写进弹簧目标；真正的 transform 由每帧的 tick 计算 */
+function setPose(name) {
+  const p = POSES[name] || POSES.stand
+  T.lean = p.lean
+  T.sink = p.sink
+  T.sqX = p.sqX
+  T.sqY = p.sqY
+  T.bend = p.bend
+  T.shiftX = p.shiftX
+  whaleSlide.classList.toggle('crawl', name === 'crawl')
+  shadow.className = name === 'stand' ? '' : name
+  whaleWrap.classList.toggle('asleep', name === 'sleep')
+}
 
+// ── Zzz ─────────────────────────────────────────────────
+let zzzTimer = null
+function startZzz() {
+  stopZzz()
+  const spawn = () => {
+    if (curState !== 'sleep') return
+    const z = document.createElement('span')
+    z.className = 'z'
+    z.textContent = Math.random() < 0.5 ? 'z' : 'Z'
+    z.style.fontSize = 10 + Math.random() * 7 + 'px'
+    z.style.left = Math.random() * 16 + 'px'
+    z.style.animationDuration = 2.4 + Math.random() * 1.2 + 's'
+    zzz.appendChild(z)
+    setTimeout(() => z.remove(), 3800)
+  }
+  spawn()
+  zzzTimer = setInterval(spawn, 1050)
+}
+function stopZzz() {
+  if (zzzTimer) { clearInterval(zzzTimer); zzzTimer = null }
+  setTimeout(() => { if (curState !== 'sleep') zzz.innerHTML = '' }, 600)
+}
+
+// ── 一次性动作：参数时间轴（有预备、有跟随、有回弹）──────
+const ACCENTS = ['squish', 'hop', 'spin', 'sway', 'roll', 'wake', 'joy']
+const ACCENT_MS = { squish: 340, hop: 620, spin: 900, sway: 1200, roll: 1100, wake: 520, joy: 1100 }
+
+const easeInOut = (p) => (p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2)
+
+/**
+ * 每个动作只描述「某一刻身体该是什么样」，交给弹簧去追，
+ * 所以同一个动作在不同姿势下都不会打架（趴着被逗也会在趴的基础上抖）。
+ */
+const ACCENT_FN = {
+  // 被戳一下：先缩，再弹回来
+  squish: (p) => {
+    const s = Math.sin(p * Math.PI)
+    return { sqY: 1 - 0.22 * s, sqX: 1 + 0.13 * s, sink: 3 * s }
+  },
+  // 跳：蹲（预备）→ 抛物线（腾空）→ 落地压扁（跟随）
+  hop: (p) => {
+    if (p < 0.20) { const k = p / 0.20; return { sqY: 1 - 0.12 * k, sink: 4 * k } }
+    if (p < 0.74) {
+      const k = (p - 0.20) / 0.54
+      const h = Math.sin(k * Math.PI)
+      return { sink: -30 * h, sqY: 1 + 0.06 * h, sqX: 1 - 0.04 * h }
+    }
+    const k = (p - 0.74) / 0.26
+    return { sqY: 1 - 0.14 * (1 - k), sink: 6 * (1 - k) }
+  },
+  // 连着蹦两下，第二下矮一点（越蹦越开心）
+  joy: (p) => {
+    const bump = (a, b, h) => {
+      if (p < a || p > b) return 0
+      return Math.sin(((p - a) / (b - a)) * Math.PI) * h
+    }
+    const air = bump(0.05, 0.45, 30) + bump(0.48, 0.92, 18)
+    const crouch = bump(0, 0.05, 4) + bump(0.45, 0.48, 4)
+    return { sink: -air + crouch, sqY: 1 + air * 0.0022, sqX: 1 - air * 0.0012, lean: Math.sin(p * 9) * 2 }
+  },
+  // 转一圈：起转先侧倾，转起来离心压扁
+  spin: (p) => ({ spin: 360 * easeInOut(p), sink: -7 * Math.sin(p * Math.PI), sqY: 1 + 0.05 * Math.sin(p * Math.PI), lean: 5 * Math.sin(p * Math.PI) }),
+  // 摇晃：像重心没站稳
+  sway: (p) => ({ lean: 8 * Math.sin(p * Math.PI * 2.3) * (1 - p * 0.5), shiftX: 4 * Math.sin(p * Math.PI * 2.3) }),
+  // 打滚：贴地滚一圈，过程中压得很扁
+  roll: (p) => ({ spin: -360 * easeInOut(p), lean: -5 * Math.sin(p * Math.PI), sink: -5 * Math.sin(p * Math.PI), sqY: 1 - 0.16 * Math.sin(p * Math.PI), sqX: 1 + 0.1 * Math.sin(p * Math.PI) }),
+  // 醒：抖一下精神
+  wake: (p) => { const s = Math.sin(p * Math.PI); return { sqY: 1 + 0.12 * s, sink: -5 * s, lean: 4 * s } }
+}
+
+let action = null
 function playAccent(name, ms) {
+  const fn = ACCENT_FN[name]
+  if (!fn) return
+  // 类名只作为「正在做什么」的标记（自检与调试用），视觉由 ACCENT_FN 驱动
   canvas.classList.remove(...ACCENTS)
-  void canvas.offsetWidth          // 强制重排，让同一个动画能连续触发
+  void canvas.offsetWidth
   canvas.classList.add(name)
-  setTimeout(() => canvas.classList.remove(name), ms || ACCENT_MS[name] || 420)
+
+  action = { name, t0: performance.now(), dur: ms || ACCENT_MS[name] || 420, fn }
+  const dur = action.dur
+  setTimeout(() => canvas.classList.remove(name), dur)
 
   if (name === 'squish') sound.click()
-  else if (name === 'hop') { sound.tone(520, 0.09, 'sine', 0.035); sound.tone(760, 0.1, 'sine', 0.028, 0.07) }
+  else if (name === 'hop' || name === 'joy') { sound.tone(520, 0.09, 'sine', 0.035); sound.tone(760, 0.1, 'sine', 0.028, 0.07) }
   else if (name === 'spin') sound.sweep(420, 980, 0.42, 0.032)
   else if (name === 'sway') sound.tone(620, 0.12, 'sine', 0.026)
   else if (name === 'roll') sound.roll()
+}
+
+// ── 每帧：算目标 → 弹簧 → 写 transform → 重绘画布 ───────
+let lastFrameT = 0
+let drawAcc = 0
+const DRAW_MS = 1000 / 32          // 画布 32fps 足够，省 CPU
+
+function stepSpring(dt, key) {
+  const s = SPRING[key]
+  const a = s.k * (T[key] - P[key]) - s.c * V[key]
+  V[key] += a * dt
+  P[key] += V[key] * dt
+  // 贴到目标就归零，避免长时间微抖
+  if (Math.abs(T[key] - P[key]) < 0.002 && Math.abs(V[key]) < 0.02) { P[key] = T[key]; V[key] = 0 }
+}
+
+function tick(now) {
+  requestAnimationFrame(tick)
+  let dt = (now - lastFrameT) / 1000
+  lastFrameT = now
+  if (!isFinite(dt) || dt <= 0) dt = 0.016
+  dt = Math.min(dt, 0.05)
+  clock += dt
+
+  // ① 基准目标 = 当前姿势
+  const base = POSES[curState] || POSES.stand
+  T.lean = base.lean
+  T.sink = base.sink
+  T.sqX = base.sqX
+  T.sqY = base.sqY
+  T.bend = base.bend
+  T.shiftX = base.shiftX
+  T.spin = 0
+
+  // ② 环境层：呼吸 + 重心转移。三条不同周期的正弦叠加，永不正正好重复
+  const asleep = curState === 'sleep'
+  const rate = asleep ? 0.42 : 1.0
+  const breathe = Math.sin(clock * 1.12 * rate + ph1) * 0.62 + Math.sin(clock * 0.47 * rate + ph2) * 0.38
+  const swayLow = Math.sin(clock * 0.29 + ph3) * 0.6 + Math.sin(clock * 0.11 + ph1) * 0.4
+
+  T.sqY += breathe * (asleep ? 0.022 : 0.014)
+  T.sqX -= breathe * (asleep ? 0.010 : 0.007)
+  T.sink += Math.sin(clock * 1.12 * rate + ph1) * (asleep ? 1.2 : 1.8)
+  if (curState === 'stand') {
+    T.lean += swayLow * 1.35
+    T.shiftX += swayLow * 2.2
+    T.bend += swayLow * 0.9
+  } else if (curState === 'crawl') {
+    T.lean += Math.sin(clock * 4.2) * 1.6
+    T.sink += Math.abs(Math.sin(clock * 4.2)) * -1.4
+  } else {
+    T.lean += swayLow * 0.5
+    T.bend += swayLow * 1.1
+  }
+
+  // ③ 一次性动作覆盖
+  let spinTarget = 0
+  if (action) {
+    const p = (now - action.t0) / action.dur
+    if (p >= 1) {
+      action = null
+    } else {
+      const patch = action.fn(Math.max(0, Math.min(1, p)))
+      for (const k in patch) {
+        if (k === 'spin') spinTarget += patch[k]          // 转多少就是多少，不交给弹簧
+        else if (k === 'shiftX') T[k] += patch[k]
+        else if (k === 'sqX' || k === 'sqY') T[k] = base[k] * patch[k]
+        else T[k] = base[k] + patch[k]
+      }
+    }
+  }
+
+  // ④ 弹簧
+  for (const k in SPRING) stepSpring(dt, k)
+  // 旋转走直连：弹簧追角度会在结束时「回弹倒转」，看起来像被弹回去
+  P.spin = spinTarget
+
+  // ⑤ 写姿势层：顺序是「先压、再转、最后落到地面上的位移」
+  const s = P
+  whalePose.style.transform =
+    'translate3d(' + s.shiftX.toFixed(2) + 'px,' + s.sink.toFixed(2) + 'px,0)' +
+    ' rotate(' + (s.lean + s.spin).toFixed(2) + 'deg)' +
+    ' scale(' + s.sqX.toFixed(4) + ',' + s.sqY.toFixed(4) + ')'
+
+  // 影子跟着身体一起变
+  const spread = Math.max(0.55, Math.min(1.9, s.sqX / Math.max(0.5, s.sqY)))
+  shadow.style.opacity = String(Math.max(0.35, Math.min(0.95, 0.85 / spread * 0.9)))
+  shadow.style.transform = 'translateX(' + (s.shiftX * 0.5).toFixed(1) + 'px) scale(' + spread.toFixed(3) + ',1)'
+
+  // ⑥ 画布形变（降频）
+  drawAcc += dt * 1000
+  if (drawAcc >= DRAW_MS) {
+    drawAcc = 0
+    BEND_V = s.bend * 2.2
+    BREATH_V = breathe * (curScale * (window.devicePixelRatio || 1)) * (asleep ? 1.0 : 1.4)
+    renderBody(BEND_V, BREATH_V)
+  }
 }
 
 /** 气泡雨：一串小气泡从脚下往上飘，互动时冒出来 */
@@ -522,29 +832,45 @@ function spawnHearts(n = 4) {
 function render(data) {
   lastSnapshot = data
 
+  // WorkBuddy 那一档显示的是「积分」，不是钱，也不该拿 DeepSeek 的余额顶上去
+  const isCredit = data.unit === 'credit'
+
   const lowBalance = typeof data.balance === 'number' &&
     typeof data.lowBalanceWarn === 'number' &&
     data.balance <= data.lowBalanceWarn
 
   // 气泡里的大数字
-  elBalance.textContent = money(data.balance)
+  elBalance.textContent = isCredit
+    ? (typeof data.balance === 'number' ? String(Math.round(data.balance)) : '—')
+    : money(data.balance)
   elBalance.classList.toggle('danger', lowBalance)
   canvas.classList.toggle('sad', lowBalance)
+  lblBalance.textContent = isCredit ? '积分' : '余额'
+  chipCoin.textContent = isCredit ? '分' : '¥'
 
   // 胶囊上那个小数字：不点开也能瞄一眼
-  chipBalance.textContent = money(data.balance)
+  chipBalance.textContent = isCredit
+    ? (typeof data.balance === 'number' ? String(Math.round(data.balance)) : '—')
+    : money(data.balance)
   chipBalance.classList.toggle('danger', lowBalance)
   chip.classList.toggle('low', lowBalance)
 
-  elToday.textContent = money(data.todayUsage)
-  const overBudget = typeof data.todayUsage === 'number' &&
+  // 积分模式下：峰谷价、当日消耗、预算、倒计时都不适用，直接收起来，
+  // 别留一堆「¥0.00」误导人
+  elToday.textContent = isCredit ? '—' : money(data.todayUsage)
+  elToday.closest('.bubble-row').style.display = isCredit ? 'none' : ''
+  elCountdown.closest('.bubble-row').style.display = isCredit ? 'none' : ''
+  elLastTurn.closest('.bubble-row').style.display = isCredit ? 'none' : ''
+  elPeriod.style.display = isCredit ? 'none' : ''
+
+  const overBudget = !isCredit && typeof data.todayUsage === 'number' &&
     typeof data.dailyBudget === 'number' &&
     data.dailyBudget > 0 &&
     data.todayUsage >= data.dailyBudget
   elToday.classList.toggle('danger', overBudget)
 
   // 预算进度
-  if (typeof data.dailyBudget === 'number' && data.dailyBudget > 0 &&
+  if (!isCredit && typeof data.dailyBudget === 'number' && data.dailyBudget > 0 &&
       typeof data.todayUsage === 'number') {
     const ratio = data.todayUsage / data.dailyBudget
     const pct = Math.min(100, Math.round(ratio * 100))
@@ -557,7 +883,7 @@ function render(data) {
   }
 
   // 上一轮消耗：金额 + token 量，这是建立成本直觉最有用的一条
-  if (data.lastTurn) {
+  if (!isCredit && data.lastTurn) {
     elLastTurn.textContent = money4(data.lastTurn.cost)
     elLastTurnTokens.textContent = humanTokens(data.lastTurn.tokens) + ' tok · ' + data.lastTurn.model
   } else {
@@ -576,18 +902,30 @@ function render(data) {
   }
   elCountdown.textContent = formatCountdown(data.minutesToSwitch)
 
+  // 积分读不到官方数时，露出「手填」这一行
+  const showWb = isCredit && data.source !== 'account'
+  wbRow.classList.toggle('hidden', !showWb)
+  if (showWb && document.activeElement !== wbCredits) {
+    wbCredits.value = typeof data.balance === 'number' ? String(Math.round(data.balance)) : ''
+  }
+
   let tip = ''
   let tipWarn = false
   if (data.error) {
     tip = data.error
+    tipWarn = isCredit
   } else if (data.directError && data.source !== 'account' && data.source !== 'api') {
     tip = data.directError + '，显示的是本地账本旧数'
     tipWarn = true
   } else if (data.apiError) {
     tip = data.apiError + '（已退回读本地账本）'
     tipWarn = true
+  } else if (isCredit && data.source === 'manual') {
+    tip = 'WorkBuddy 没开放余额接口，这里是你手填的积分'
   } else if (lowBalance) {
-    tip = '余额只剩 ' + money(data.balance) + '，跑重活前先充点'
+    tip = isCredit
+      ? '积分只剩 ' + Math.round(data.balance) + ' 了'
+      : '余额只剩 ' + money(data.balance) + '，跑重活前先充点'
     tipWarn = true
   } else if (overBudget) {
     tip = '今日已花 ' + money(data.todayUsage) + '，超过预算 ' + money(data.dailyBudget)
@@ -610,13 +948,16 @@ function render(data) {
 
 function footerText(data) {
   const parts = []
+  const isCredit = data.unit === 'credit'
   parts.push(
-    data.source === 'account' ? '平台直连'
-      : data.source === 'api' ? 'API key'
-        : data.source === 'ledger' ? '本地账本'
-          : '无数据'
+    isCredit
+      ? (data.source === 'account' ? 'WorkBuddy 直连' : data.source === 'manual' ? '手动填写' : '无数据')
+      : data.source === 'account' ? '平台直连'
+        : data.source === 'api' ? 'API key'
+          : data.source === 'ledger' ? '本地账本'
+            : '无数据'
   )
-  if (data.source === 'account' && typeof data.toppedUp === 'number' && typeof data.granted === 'number') {
+  if (!isCredit && data.source === 'account' && typeof data.toppedUp === 'number' && typeof data.granted === 'number') {
     parts.push('充值 ' + data.toppedUp.toFixed(2) + ' + 赠送 ' + data.granted.toFixed(2))
   }
   if (typeof data.ageSec === 'number') {
@@ -630,6 +971,23 @@ function footerText(data) {
 
 // ── 明细面板 ────────────────────────────────────────────
 function renderDetail(data) {
+  // 积分模式下没有「按模型花费 / 逐轮流水 / 近 7 天」这些东西，别拿空图表糊弄
+  if (data.unit === 'credit') {
+    elDetailTurns.textContent = ''
+    elModelList.innerHTML = ''
+    const note = document.createElement('div')
+    note.className = 'empty-note'
+    note.textContent = data.source === 'account'
+      ? 'WorkBuddy 积分已直连读到。明细（按模型、逐轮）需要 WorkBuddy 的用量接口，目前没开放。'
+      : 'WorkBuddy 没有开放积分查询接口，这一档的积分是你在面板里手填的。\n想看成体系的用量明细，切回 DSH。'
+    note.style.whiteSpace = 'pre-line'
+    elModelList.appendChild(note)
+    elEventList.innerHTML = ''
+    elWeek.innerHTML = ''
+    elDetailFoot.textContent = footerText(data)
+    return
+  }
+
   elDetailTurns.textContent = data.turnCount ? data.turnCount + ' 轮' : ''
 
   // 今日按模型
@@ -796,6 +1154,21 @@ segAgent.addEventListener('click', async (e) => {
   cfg = await window.pet.setConfig({ target: btn.dataset.agent })
   syncAgentUI()
   sound.click()
+  // 立刻换成那一家的数：不能切了 WorkBuddy 还挂着 DeepSeek 的余额
+  const fresh = await window.pet.refreshData()
+  render(fresh)
+  resumeIdle()
+})
+
+// 手填 WorkBuddy 积分
+document.getElementById('wbCreditsOk').addEventListener('click', async () => {
+  const raw = wbCredits.value.trim()
+  const n = raw === '' ? null : Number(raw)
+  if (raw !== '' && (!isFinite(n) || n < 0)) { flashHint('积分要填个非负数字', true); return }
+  cfg = await window.pet.setConfig({ wbCredits: n, wbCreditsAt: Date.now() })
+  const fresh = await window.pet.refreshData()
+  render(fresh)
+  flashHint(n === null ? '已清空手填积分' : '已记住 ' + Math.round(n) + ' 积分')
   resumeIdle()
 })
 
@@ -989,8 +1362,15 @@ whaleWrap.addEventListener('mousedown', (e) => {
 
   const r = whaleWrap.getBoundingClientRect()
   const onHead = (e.clientY - r.top) / r.height < 0.34
+  const wasSleeping = curState === 'sleep'
 
   clearTimeout(holdTimer)
+  // 摸一下睡着的它：直接叫醒，别按着不放
+  if (wasSleeping && !bubbleOpen) {
+    holdTimer = setTimeout(() => { if (pressing && !dragging) wakeUp(true) }, 60)
+    return
+  }
+
   if (onHead) {
     // 按住头顶 0.65 秒 → 摸头
     holdTimer = setTimeout(() => {
@@ -1013,6 +1393,14 @@ whaleWrap.addEventListener('mousedown', (e) => {
   }
 })
 
+/** 睡醒：先动一下再站起来，不是瞬间切换 */
+function wakeUp(withLine) {
+  if (curState !== 'sleep') return
+  stopZzz()
+  playAccent('wake')
+  enterState('stand', withLine !== false)
+}
+
 window.addEventListener('mousemove', (e) => {
   updateTilt(e.clientX, e.clientY)
   if (!pressing || dragging) return
@@ -1020,6 +1408,7 @@ window.addEventListener('mousemove', (e) => {
   if (dist > 4) {
     dragging = true
     clearTimeout(holdTimer)
+    window.pet.walkStop()          // 一拎起来就别自己走了
     window.pet.dragStart()
   }
 })
@@ -1043,36 +1432,84 @@ window.addEventListener('mouseup', (e) => {
     dragging = false
     canvas.style.transform = ''
     window.pet.dragEnd()
+    // 松手 → 落地：给一点向下的速度和一次压缩，弹簧自己会「咚」一下再站住
+    V.sink += 38
+    V.sqY -= 3.2
+    V.sqX += 1.6
+    if (curState === 'crawl') window.pet.walkStop()
     return
   }
   if (holdFired) { holdFired = false; return }      // 摸头 / 趴下那次不算点击
+  if (curState === 'sleep') { wakeUp(true); return } // 睡着的第一下只负责叫醒
 
   const now = Date.now()
   if (now - lastClickAt < 320) {
-    // 双击：转一圈 + 冒爱心（纯互动，不开面板）
+    // 双击：连蹦两下 + 撒爱心（纯互动，不开面板）
     lastClickAt = 0
-    playAccent('spin')
-    spawnHearts(6)
-    spawnBubbles(9)
+    playAccent('joy')
+    spawnHearts(7)
+    spawnBubbles(10)
+    if (curState === 'prone' || curState === 'supine') enterState('stand', false)
     showSpeech(fill(pick(LINES.happy)), 'love')
     return
   }
   lastClickAt = now
 
-  // 单击：只逗它，一次随机一个动作。**不打开面板。**
+  // 单击：只逗它，看它此刻什么姿势给什么反应。**不打开面板。**
   spawnBubbles(5 + Math.floor(Math.random() * 3))
-  const roll = Math.random()
-  if (roll < 0.42) playAccent('squish')
-  else if (roll < 0.66) playAccent('hop')
-  else if (roll < 0.78) playAccent('sway')
-  else if (roll < 0.90) playAccent('roll')
-  else {
-    // 逗它有时候会真的换个姿势，而不是只抖一下
-    enterState(weightedNext([['prone', 1], ['supine', 1], ['stand', 1], ['crawl', 1]]), true)
+  if (curState === 'prone' || curState === 'supine' || curState === 'crawl') {
+    // 趴着被戳 → 懒洋洋扭一下，或者干脆翻个身，不会一下子蹦起来
+    const r = Math.random()
+    if (r < 0.45) playAccent('squish')
+    else if (r < 0.7) playAccent('sway')
+    else if (r < 0.85) enterState('sleep', true)
+    else enterState('stand', true)
+  } else {
+    const r = Math.random()
+    if (r < 0.4) playAccent('squish')
+    else if (r < 0.66) playAccent('hop')
+    else if (r < 0.78) playAccent('sway')
+    else if (r < 0.9) playAccent('roll')
+    else enterState(weightedNext([['prone', 2], ['supine', 1], ['stretch', 2], ['crawl', 1]]), true)
   }
 
   if (Math.random() < 0.3) say('hello')
 })
+
+// ── 缩放：Ctrl+滚轮直接改，不用进任何菜单 ───────────────
+let scaleSaveTimer = null
+function setScale(v, save) {
+  const k = Math.max(0.55, Math.min(2.0, Math.round(v * 100) / 100))
+  if (Math.abs(k - curScale) < 0.005) return
+  applyScale(k)
+  if (save !== false) {
+    clearTimeout(scaleSaveTimer)
+    scaleSaveTimer = setTimeout(() => window.pet.setConfig({ scale: k }), 160)
+  }
+}
+
+whaleWrap.addEventListener('wheel', (e) => {
+  if (!e.ctrlKey) return
+  e.preventDefault()
+  setScale(curScale + (e.deltaY > 0 ? -0.05 : 0.05))
+}, { passive: false })
+
+// 角色旁边那对 ＋／－（常驻，一眼能看见）
+sizeBtns.addEventListener('click', (e) => {
+  const b = e.target.closest('.szbtn')
+  if (!b) return
+  e.stopPropagation()
+  setScale(curScale + Number(b.dataset.step) / 100)
+  sound.click()
+})
+
+// 面板里的无级滑杆：拖动时舞台立刻变，窗口尺寸随后跟上（160ms 内的多次拖动合并成一次）
+if (sizeRange) {
+  sizeRange.addEventListener('input', () => setScale(Number(sizeRange.value) / 100))
+  sizeRange.addEventListener('change', () => setScale(Number(sizeRange.value) / 100))
+}
+document.getElementById('sizeMinus').addEventListener('click', () => { setScale(curScale - 0.05); resumeIdle() })
+document.getElementById('sizePlus').addEventListener('click', () => { setScale(curScale + 0.05); resumeIdle() })
 
 // 右键角色 → 快捷菜单
 whaleWrap.addEventListener('contextmenu', (e) => {
@@ -1091,21 +1528,36 @@ let lastInteractAt = Date.now()
 })
 
 function scheduleIdleAction() {
-  const wait = 18000 + Math.random() * 26000
+  const wait = 16000 + Math.random() * 24000
   setTimeout(() => {
     if (!bubbleOpen && Date.now() - lastInteractAt > 12000) {
-      // 站着才抖一下；趴着/躺着就安安稳稳待着，别一直抽
+      // 站着才抖一下；趴着/躺着/睡着就安安稳稳待着，别一直抽（一直在抽最假）
       if (curState === 'stand') {
-        if (Math.random() < 0.45) playAccent('sway')
-        else if (Math.random() < 0.3) playAccent('hop')
-        else say('lazy')
-      } else if (curState === 'supine' && Math.random() < 0.3) {
+        const r = Math.random()
+        if (r < 0.4) playAccent('sway')
+        else if (r < 0.65) playAccent('hop')
+        else if (r < 0.85) say('lazy')
+        else enterState('stretch', true)
+      } else if (curState === 'supine' && Math.random() < 0.35) {
         playAccent('roll')            // 躺着翻个身，但姿势不变
+      } else if (curState === 'prone' && Math.random() < 0.5) {
+        enterState('sleep', true)     // 趴久了会睡着
       }
     }
     scheduleIdleAction()
   }, wait)
 }
+
+// 走到显示器边缘 → 转身往回走，别贴着边不动
+window.pet.onWalkEnd((info) => {
+  if (info && info.edge && curState === 'crawl') {
+    setTimeout(() => {
+      if (curState === 'crawl' && !bubbleOpen && cfg.roam !== false) {
+        window.pet.walk(Math.random() < 0.5 ? -1 : 1, 1500 + Math.random() * 2000)
+      }
+    }, 700)
+  }
+})
 
 // ── 启动 ────────────────────────────────────────────────
 async function boot() {
@@ -1132,6 +1584,7 @@ async function boot() {
 
   enterState('stand', false)      // 起始姿势
   scheduleIdleAction()
+  requestAnimationFrame((t) => { lastFrameT = t; tick(t) })   // 动画引擎跑起来
 }
 
 // 调试用：外部可调它展开（截图/自检用）
@@ -1163,6 +1616,7 @@ window.__petSound = () => {
   try { sound.tone(440, 0.05, 'sine', 0.02); return true } catch { return false }
 }
 window.__petBubbles = (n) => { spawnBubbles(n || 5); return bubbles.children.length }
+window.__petUnit = () => (lastSnapshot && lastSnapshot.unit) || 'cny'
 window.__petSoundAll = () => {
   try {
     ;['click', 'open', 'close', 'happy', 'plop', 'wake', 'crawl', 'roll'].forEach((k) => sound[k]())
@@ -1181,8 +1635,11 @@ window.pet.onOpenPanel(() => setBubble(true))
 
 window.pet.onData((data) => {
   lastSnapshot = data
-  if (bubbleOpen) render(data)
-  else if (typeof data.balance === 'number' && data.balance <= data.lowBalanceWarn && Math.random() < 0.25) {
+  // 无论面板开没开都要刷：胶囊上的数字、单位（¥ / 积分）也得跟着变
+  render(data)
+  if (!bubbleOpen && typeof data.balance === 'number' &&
+      typeof data.lowBalanceWarn === 'number' &&
+      data.balance <= data.lowBalanceWarn && Math.random() < 0.25) {
     say('low')      // 余额低的时候偶尔提醒一句，不打扰
   }
 })

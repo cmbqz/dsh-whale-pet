@@ -12,7 +12,7 @@
     <div id="bubble" class="hidden">
       <!-- 数据区 -->
       <div class="bubble-row main">
-        <span class="label">余额</span>
+        <span class="label" id="lblBalance">余额</span>
         <span id="balance" class="value">—</span>
         <span id="period" class="tag valley">谷</span>
       </div>
@@ -36,6 +36,13 @@
       </div>
 
       <div id="tip" class="tip"></div>
+
+      <!-- WorkBuddy 积分（官方没开放接口，读不到就手填）-->
+      <div id="wbRow" class="row hidden">
+        <span class="label w">积分</span>
+        <input id="wbCredits" class="sel" type="number" min="0" step="1" placeholder="填当前积分" />
+        <button id="wbCreditsOk" class="mini solid">存</button>
+      </div>
 
       <!-- 连接区：连哪个 Agent + 用哪个模型 -->
       <div class="sect">
@@ -62,6 +69,18 @@
           </div>
         </div>
         <div id="dshHint" class="hint"></div>
+      </div>
+
+      <!-- 角色大小：无级拖动，拖到哪立刻多大 -->
+      <div class="sect">
+        <div class="sect-title">角色</div>
+        <div class="row size-row">
+          <span class="label w">大小</span>
+          <button id="sizeMinus" class="stepbtn" title="小一点">－</button>
+          <input id="sizeRange" class="range" type="range" min="55" max="200" step="1" value="100" />
+          <button id="sizePlus" class="stepbtn" title="大一点">＋</button>
+          <span id="sizeVal" class="sub size-val">100%</span>
+        </div>
       </div>
 
       <div class="actions">
@@ -93,7 +112,7 @@
     </div>
 
     <!-- 角色本体：四层结构，各管一种运动，互不打架 -->
-    <!--   whaleWrap 呼吸浮动 → whalePose 姿势 → whaleSlide 爬行位移 → canvas 小动作 -->
+    <!--   whaleWrap 呼吸浮动 → whalePose 姿势 → whaleSlide 爬行位移 → canvas 身体形变 -->
     <div id="shadow"></div>
     <div id="whaleWrap">
       <div id="whalePose">
@@ -101,6 +120,15 @@
           <canvas id="whale"></canvas>
         </div>
       </div>
+    </div>
+
+    <!-- 睡觉时冒的 Zzz -->
+    <div id="zzz"></div>
+
+    <!-- 鼠标停在角色上才出现的大小按钮：不用进菜单也能直接调 -->
+    <div id="sizeBtns">
+      <button class="szbtn" data-step="10" title="放大">＋</button>
+      <button class="szbtn" data-step="-10" title="缩小">－</button>
     </div>
 
     <!-- 角色台词：气泡收起时冒出来 -->

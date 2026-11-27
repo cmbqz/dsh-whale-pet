@@ -1,8 +1,8 @@
 {
   "name": "dsh-whale-pet",
   "productName": "DSH鲸鱼桌宠",
-  "version": "1.1.0",
-  "description": "DSH 鲸鱼桌宠：常驻桌面显示 DeepSeek 余额与今日用量，会站会趴会躺会爬，零 token 消耗",
+  "version": "1.2.0",
+  "description": "DSH 鲸鱼桌宠：常驻桌面显示 DeepSeek 余额与今日用量，会站会趴会躺会睡会走动，零 token 消耗",
   "main": "main.js",
   "scripts": {
     "start": "electron .",

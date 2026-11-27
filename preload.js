@@ -7,6 +7,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 contextBridge.exposeInMainWorld('pet', {
   // 数据
   getData: () => ipcRenderer.invoke('data:get'),
+  refreshData: () => ipcRenderer.invoke('data:refresh'),
   onData: (cb) => ipcRenderer.on('data:update', (_e, data) => cb(data)),
 
   // 配置
@@ -24,6 +25,11 @@ contextBridge.exposeInMainWorld('pet', {
   setPanelHeight: (h) => ipcRenderer.send('ui:panel-height', h),
   showMenu: () => ipcRenderer.send('ui:show-menu'),
   onOpenPanel: (cb) => ipcRenderer.on('ui:open-panel', () => cb()),
+
+  // 走动：让窗口本身在桌面底部移动（渲染层管不到窗口外面）
+  walk: (dir, ms) => ipcRenderer.send('pet:walk', { dir, ms }),
+  walkStop: () => ipcRenderer.send('pet:walk-stop'),
+  onWalkEnd: (cb) => ipcRenderer.on('pet:walk-end', (_e, info) => cb(info)),
 
   // 唤起 Agent（target: 'dsh' | 'wb'）
   openAgent: (target) => ipcRenderer.send('agent:open', target),
