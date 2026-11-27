@@ -873,7 +873,7 @@ ipcMain.handle('config:set', (_e, patch) => {
   updateConfig(patch)
   // 换连接目标 / 改手填积分 → 重新取一次数，别让面板挂着上一家的旧数字。
   // 注意：这里不能 await —— 取数要走网络，一旦等它，界面切档会卡住半秒以上。
-  if (patch && ('target' in patch || 'wbCredits' in patch || 'wbCreditsAt' in patch)) {
+  if (patch && ('target' in patch || 'wbCredits' in patch || 'wbCreditsAt' in patch || 'apiKey' in patch)) {
     setTimeout(async () => {
       if (!win || win.isDestroyed()) return
       try { win.webContents.send('data:update', await getSnapshot()) } catch { /* 忽略 */ }

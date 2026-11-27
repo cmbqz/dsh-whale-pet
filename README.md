@@ -117,6 +117,17 @@ npm run package      # 再压成一个 zip
 
 `scripts/build-portable.js` 直接复用 `node_modules` 里的 Electron，不会重新下载，离线也能打。
 
+## 第一次打开要先做一件事
+
+余额有两条路，程序会自己挑：
+
+1. **你登录过 DSH** → 直接读它的登录态，什么都不用填
+2. **没装过 DSH / 没登录** → 面板里会冒出「API Key」一行，填自己的 DeepSeek Key（`sk-` 开头），能读到钱包余额
+
+Key 只存在本机 `%APPDATA%\DSH鲸鱼桌宠\config.json`，不联网发送到别处（除了 `api.deepseek.com` 自己）。
+
+> 别人下载这个程序，看到的是**他自己**的余额。作者的数据不会跟着安装包走——安装包里没有 `config.json`。
+
 ## 怎么用
 
 | 操作 | 效果 |

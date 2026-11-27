@@ -9,3 +9,4 @@ pose-*.png
 *.log
 .DS_Store
 Thumbs.db
+out-*/

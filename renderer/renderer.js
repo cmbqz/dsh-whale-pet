@@ -56,6 +56,8 @@ const sizeVal = document.getElementById('sizeVal')
 const zzz = document.getElementById('zzz')
 const wbRow = document.getElementById('wbRow')
 const wbCredits = document.getElementById('wbCredits')
+const keyRow = document.getElementById('keyRow')
+const apiKeyInput = document.getElementById('apiKeyInput')
 const lblBalance = document.getElementById('lblBalance')
 
 const segAgent = document.getElementById('segAgent')
@@ -961,13 +963,20 @@ function render(data) {
     wbCredits.value = typeof data.balance === 'number' ? String(Math.round(data.balance)) : ''
   }
 
+  // 不是 DSH 登录态、也还没填 key → 露出 Key 输入行（别人拿到程序的第一道坎）
+  const needKey = !isCredit && !data.hasApiKey && data.source !== 'account'
+  keyRow.classList.toggle('hidden', !needKey)
+
   let tip = ''
   let tipWarn = false
   if (data.error) {
     tip = data.error
     tipWarn = isCredit
+  } else if (needKey && !data.directError) {
+    tip = '没读到 DSH 登录态 —— 填个自己的 DeepSeek API Key 就能看余额'
+    tipWarn = true
   } else if (data.directError && data.source !== 'account' && data.source !== 'api') {
-    tip = data.directError + '，显示的是本地账本旧数'
+    tip = data.directError + (data.hasApiKey ? '，显示的是本地账本旧数' : '，填个 API Key 或先登录 DSH')
     tipWarn = true
   } else if (data.apiError) {
     tip = data.apiError + '（已退回读本地账本）'
@@ -1224,6 +1233,26 @@ document.getElementById('wbCreditsOk').addEventListener('click', async () => {
   resumeIdle()
 })
 
+// 填自己的 DeepSeek API Key：没有 DSH 登录态的人靠这个读余额
+async function saveApiKey() {
+  const v = apiKeyInput.value.trim()
+  if (v && !/^sk-[A-Za-z0-9_-]{10,}$/.test(v)) {
+    flashHint('这不像 DeepSeek 的 Key（应以 sk- 开头）', true)
+    return
+  }
+  cfg = await window.pet.setConfig({ apiKey: v })
+  apiKeyInput.value = ''
+  const fresh = await window.pet.refreshData()
+  render(fresh)
+  sound.click()
+  showSpeech(v ? '记下了，我去查余额' : '已经清掉了')
+  resumeIdle()
+}
+document.getElementById('apiKeyOk').addEventListener('click', saveApiKey)
+apiKeyInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); saveApiKey() }
+})
+
 segEffort.addEventListener('click', async (e) => {
   const btn = e.target.closest('button[data-effort]')
   if (!btn || btn.disabled) return
@@ -1332,7 +1361,12 @@ function updateTilt(cx, cy) {
 
 // ── 展开 / 收起 ─────────────────────────────────────────
 function setBubble(open) {
-  if (open === bubbleOpen) return
+  if (open === bubbleOpen) {
+    // 状态没变也要把主进程同步一次：主进程的 expanded 决定「允许不允许自己走动」，
+    // 两边一旦不同步，角色就再也不会在桌面上爬了（而且很难查）。
+    window.pet.setExpanded(open)
+    return
+  }
   bubbleOpen = open
   chip.classList.toggle('open', open)
   if (open) {
@@ -1696,6 +1730,11 @@ async function boot() {
 
 // 调试用：外部可调它展开（截图/自检用）
 window.__petOpen = () => setBubble(true)
+window.__petClose = () => setBubble(false)
+window.__petDebug = async () => {
+  const c = await window.pet.getConfig()
+  return { roam: cfg.roam, mainRoam: c.roam, mainKeys: Object.keys(c).join(','), bubbleOpen, state: curState }
+}
 window.__petOpenDetail = () => { setBubble(true); setTimeout(openDetail, 260) }
 window.__petState = () => ({
   state: curState,

@@ -7,8 +7,10 @@ const fs = require('node:fs')
 const { execFileSync } = require('node:child_process')
 
 const ROOT = path.join(__dirname, '..')
-const SRC = path.join(ROOT, 'dist', 'DSH鲸鱼桌宠-win64')
-const ZIP = path.join(ROOT, 'dist', 'DSH鲸鱼桌宠-win64.zip')
+const SRC = process.env.PET_OUT_DIR
+  ? path.resolve(process.env.PET_OUT_DIR)
+  : path.join(ROOT, 'dist', 'DSH鲸鱼桌宠-win64')
+const ZIP = path.join(path.dirname(SRC), path.basename(SRC) + '.zip')
 
 if (!fs.existsSync(SRC)) {
   console.error('还没打包，先跑 npm run build')

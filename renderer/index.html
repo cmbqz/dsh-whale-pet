@@ -37,6 +37,13 @@
 
       <div id="tip" class="tip"></div>
 
+      <!-- 数据源：没登录过 DSH 的人，填自己的 API Key 也能读余额 -->
+      <div id="keyRow" class="row hidden">
+        <span class="label w">API Key</span>
+        <input id="apiKeyInput" class="sel" type="password" placeholder="sk-… 填了才能读余额" autocomplete="off" />
+        <button id="apiKeyOk" class="mini solid">存</button>
+      </div>
+
       <!-- WorkBuddy 积分（官方没开放接口，读不到就手填）-->
       <div id="wbRow" class="row hidden">
         <span class="label w">积分</span>

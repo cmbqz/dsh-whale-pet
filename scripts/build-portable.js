@@ -14,7 +14,11 @@ const path = require('node:path')
 
 const ROOT = path.join(__dirname, '..')
 const ELECTRON_DIST = path.join(ROOT, 'node_modules', 'electron', 'dist')
-const OUT_DIR = path.join(ROOT, 'dist', 'DSH鲸鱼桌宠-win64')
+// 允许输出到别处（PET_OUT_DIR）。打包时旧版本可能正开着、文件被占用，
+// 换个目录就能在不关掉它的前提下产出新版。
+const OUT_DIR = process.env.PET_OUT_DIR
+  ? path.resolve(process.env.PET_OUT_DIR)
+  : path.join(ROOT, 'dist', 'DSH鲸鱼桌宠-win64')
 const APP_DIR = path.join(OUT_DIR, 'resources', 'app')
 const EXE_NAME = 'DSH鲸鱼桌宠.exe'
 

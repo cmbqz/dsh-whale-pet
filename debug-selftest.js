@@ -254,6 +254,9 @@ module.exports = async function runSelfTest(win, ctx) {
     push('爬行时角色没有跑出窗口', crawl.rect[0] > -40 && crawl.rect[1] < crawl.iw + 40, '左右边界 ' + crawl.rect.join(' ~ ') + '（窗口宽 ' + crawl.iw + '）')
 
     // 状态机自己会不会走：等它自己换一次
+    // 面板开着时状态机会故意赖着不动（怕挡你看数据），所以这里必须先收起
+    await exec(`window.__petClose && window.__petClose()`)
+    await wait(400)
     const s0 = await exec(`window.__petState().state`)
     await exec(`window.__petSetState('supine')`)
     const auto = await exec(`new Promise((res) => {
@@ -292,6 +295,13 @@ module.exports = async function runSelfTest(win, ctx) {
       '两帧差 ' + (motion.a === motion.b ? '0（有问题）' : '正常'))
 
     // 爬 = 窗口真的在桌面上挪，不是原地抖
+    // 先挪到屏幕偏左的位置：贴着右边缘时「往右走」会被边界拦住，位移为 0 会被误判
+    await exec(`window.__petClose && window.__petClose()`)
+    await exec(`window.pet.setExpanded(false); window.pet.walkStop()`)
+    await wait(300)
+    const keepY = win.getBounds().y
+    win.setPosition(400, keepY)
+    await wait(300)
     const posBefore = win.getBounds()
     await exec(`window.__petSetState('crawl')`)
     await wait(2400)
