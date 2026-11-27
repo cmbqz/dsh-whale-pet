@@ -25,7 +25,20 @@ const KEEP_LOCALES = new Set(['zh-CN.pak', 'en-US.pak', 'zh-TW.pak'])
 const APP_FILES = ['main.js', 'preload.js', 'package.json', 'renderer', 'assets']
 
 function rmrf(p) {
-  if (fs.existsSync(p)) fs.rmSync(p, { recursive: true, force: true })
+  if (!fs.existsSync(p)) return
+  try {
+    fs.rmSync(p, { recursive: true, force: true })
+    return
+  } catch { /* 有些受管环境不让直接删目录，往下走 */ }
+  // 退一步：把旧产物挪开就行，别让构建卡在「删不掉」上。
+  // 挪开的目录不在 OUT_DIR 里，不会被打进 zip。
+  const aside = p + '.old-' + Date.now()
+  try {
+    fs.renameSync(p, aside)
+    console.log('  旧产物删不掉，已挪到 ' + path.basename(aside) + '（可手动删除）')
+  } catch {
+    console.log('  旧产物无法清理，覆盖写入')
+  }
 }
 
 function copyDir(src, dst, filter) {
