@@ -53,7 +53,6 @@ const chipCoin = document.querySelector('.chip-coin')
 
 const sizeRange = document.getElementById('sizeRange')
 const sizeVal = document.getElementById('sizeVal')
-const sizeBtns = document.getElementById('sizeBtns')
 const zzz = document.getElementById('zzz')
 const wbRow = document.getElementById('wbRow')
 const wbCredits = document.getElementById('wbCredits')
@@ -510,6 +509,16 @@ const SPRING = {
 let BEND_V = 0        // 上一帧画到画布上的弯曲值（缩放重绘时沿用，避免闪一下）
 let BREATH_V = 0
 
+// ── 「提起」状态：按住 = 把它拎离地面，松开 = 放下 ──────────
+// 拎着走的时候身体会被拉长、脚离地、随移动方向摆荡；
+// 松手给它一个向下的速度，落地压缩回弹，看起来才有重量。
+let lifting = false
+let liftY = 0         // 当前离地高度（正=抬起，画面上用 -liftY 表示向上）
+let liftV = 0
+let dragVX = 0        // 水平拖动速度（px/帧），用来驱动摆荡
+let crawlDir = 1      // 爬行方向：1 向右 / -1 向左（角色跟着翻面）
+let dirX = 1          // 平滑后的朝向，避免瞬间翻面闪一下
+
 // 每个状态：停留多久（秒区间）、下一步可能去哪（带权重）
 const BEHAVIOR = {
   stand:   { dwell: [7, 16],   next: [['prone', 3], ['crawl', 4], ['stretch', 2], ['supine', 1], ['stand', 2]] },
@@ -572,10 +581,18 @@ function enterState(name, withLine) {
   curState = name
   setPose(name)
 
-  // 爬行 = 真的让窗口在桌面上挪，不是原地抖
+  // 预备动作：倒下去之前先「蹲」一下，站起来之前先「撑」一下。
+  // 少了这一下，姿势切换就是瞬间插值，看着才僵（Shimeji 的过场帧也是这个作用）。
+  if (from && from !== name) {
+    if (name === 'prone' || name === 'supine' || name === 'sleep') { V.sink += 12; V.sqY -= 1.0 }
+    else if (name === 'stand') { V.sink -= 7 }
+  }
+
+  // 爬行 = 真的让窗口在桌面上挪，不是原地抖；走得更远一点，用户才看得见
   if (name === 'crawl') {
     const dir = Math.random() < 0.5 ? -1 : 1
-    if (cfg.roam !== false && !bubbleOpen) window.pet.walk(dir, 1200 + Math.random() * 2400)
+    crawlDir = dir
+    if (cfg.roam !== false && !bubbleOpen) window.pet.walk(dir, 2400 + Math.random() * 2600)
     sound.crawl()
   } else if (from === 'crawl') {
     window.pet.walkStop()
@@ -751,6 +768,34 @@ function tick(now) {
     T.bend += swayLow * 1.1
   }
 
+  // ②' 提起 / 放下：拎着的时候被拉长、离地，随水平速度摆荡；松手自由落下
+  {
+    // 只按住没拖动时微微离地（被捏住），真拖起来才抬到 13px
+    const targetLift = dragging ? 13 : (lifting ? 5 : 0)
+    // 抬起快、落地有重力：下落时给一个额外加速度，才像「放下去」而不是慢慢飘回去
+    const k = lifting ? 190 : 150
+    const c = lifting ? 18 : 15
+    liftV += (k * (targetLift - liftY) - c * liftV) * dt
+    if (!lifting) liftV += 520 * dt          // 重力
+    liftY += liftV * dt
+    if (liftY < 0) { liftY = 0; if (liftV < 0) liftV = 0 }
+    if (liftY > 22) { liftY = 22; liftV = 0 }
+
+    dragVX *= 0.86                            // 速度衰减，摆动才会自己收回中线
+    if (lifting) {
+      T.sink -= liftY                        // 抬起来 → 向上（canvas 里 y 向下）
+      T.sqY += 0.055 * (liftY / 13)          // 被拎着拉长
+      T.sqX -= 0.032 * (liftY / 13)
+      T.lean += Math.max(-11, Math.min(11, -dragVX * 0.85))   // 往哪甩就往哪荡
+      T.bend += Math.max(-10, Math.min(10, dragVX * 0.5))
+      T.shiftX += Math.max(-7, Math.min(7, -dragVX * 0.5))
+    } else if (liftY > 0.2) {
+      T.sink -= liftY
+      T.sqY += 0.05 * (liftY / 13)
+      T.sqX -= 0.03 * (liftY / 13)
+    }
+  }
+
   // ③ 一次性动作覆盖
   let spinTarget = 0
   if (action) {
@@ -775,15 +820,22 @@ function tick(now) {
 
   // ⑤ 写姿势层：顺序是「先压、再转、最后落到地面上的位移」
   const s = P
+  // 朝向：爬行时朝行进方向，转身用 ~0.1s 过渡，不是瞬间翻面
+  const dirTarget = curState === 'crawl' ? crawlDir : 1
+  dirX += (dirTarget - dirX) * Math.min(1, dt * 9)
+  if (Math.abs(dirX) < 0.1) dirX = dirX < 0 ? -0.1 : 0.1
   whalePose.style.transform =
     'translate3d(' + s.shiftX.toFixed(2) + 'px,' + s.sink.toFixed(2) + 'px,0)' +
     ' rotate(' + (s.lean + s.spin).toFixed(2) + 'deg)' +
-    ' scale(' + s.sqX.toFixed(4) + ',' + s.sqY.toFixed(4) + ')'
+    ' scale(' + (s.sqX * dirX).toFixed(4) + ',' + s.sqY.toFixed(4) + ')'
 
-  // 影子跟着身体一起变
+  // 影子跟着身体一起变；被拎起来时离地，影子要缩小、变淡
   const spread = Math.max(0.55, Math.min(1.9, s.sqX / Math.max(0.5, s.sqY)))
-  shadow.style.opacity = String(Math.max(0.35, Math.min(0.95, 0.85 / spread * 0.9)))
-  shadow.style.transform = 'translateX(' + (s.shiftX * 0.5).toFixed(1) + 'px) scale(' + spread.toFixed(3) + ',1)'
+  const air = Math.min(1, liftY / 13)                       // 0=踩地 1=完全离地
+  shadow.style.opacity = String(Math.max(0.12, Math.min(0.95, 0.85 / spread * 0.9 * (1 - air * 0.55))))
+  shadow.style.transform =
+    'translateX(' + (s.shiftX * 0.5).toFixed(1) + 'px)' +
+    ' scale(' + (spread * (1 - air * 0.32)).toFixed(3) + ',' + (1 - air * 0.25).toFixed(3) + ')'
 
   // ⑥ 画布形变（降频）
   drawAcc += dt * 1000
@@ -1234,6 +1286,9 @@ btnDetailBack.addEventListener('click', closeDetail)
 // ── 鼠标穿透：只有角色、胶囊、面板区域接收点击 ──────────
 let lastIgnore = null
 function syncHitTest(e) {
+  // 拖拽 / 按住期间一律不切穿透：窗口正跟着光标跑，命中检测必然判错，
+  // 一判错就穿透，一穿透就收不到 mouseup —— 那就是「放也放不下」的根源
+  if (dragging || pressing) return
   const el = document.elementFromPoint(e.clientX, e.clientY)
   const onWhale = !!(el && el.closest('#whaleWrap'))
   const onBubble = !!(el && el.closest('#bubble'))
@@ -1250,6 +1305,7 @@ function syncHitTest(e) {
 document.addEventListener('mousemove', syncHitTest)
 
 window.addEventListener('mouseleave', () => {
+  if (dragging || pressing) return
   if (lastIgnore !== true) {
     lastIgnore = true
     window.pet.setIgnoreMouse(true)
@@ -1350,12 +1406,28 @@ let lastX = 0
 let lastClickAt = 0
 let holdTimer = null
 let holdFired = false
+let pressAt = 0
+
+// 拖拽心跳：按住不动时没有 mousemove，全靠这里续命，
+// 主进程才不会把「提着不动」误判成「松手了」。只在拖拽期间跑。
+setInterval(() => { if (dragging) window.pet.dragBeat() }, 150)
+
+// 兜底自愈：mouseup 一旦丢了（光标抬在窗口外、被系统截走），
+// 「按住」状态会残留，角色会一直黏在光标上、还会挡住桌面点击。
+// 拖拽超过 15 秒、或只是按住超过 2.5 秒没抬起，就主动复位。
+setInterval(() => {
+  const held = Date.now() - pressAt
+  if (dragging && held > 15000) finishDrag(true)
+  else if (pressing && !dragging && held > 2500) finishDrag(true)
+}, 1200)
 
 whaleWrap.addEventListener('mousedown', (e) => {
   if (e.button !== 0) return
   pressing = true
   dragging = false
+  lifting = true            // 一按下去就被「捏住」，脚离地一点
   holdFired = false
+  pressAt = Date.now()
   startX = e.screenX
   startY = e.screenY
   lastX = e.screenX
@@ -1415,30 +1487,63 @@ window.addEventListener('mousemove', (e) => {
 
 // 拖动时身体朝移动方向倾斜，像被拎着走
 window.addEventListener('mousemove', (e) => {
+  // 鼠标已经松开了却还在收事件（松手落在窗口外最常见）→ 立刻放下，绝不让它继续跟着
+  if ((pressing || dragging) && e.isTrusted && e.buttons === 0) { finishDrag(true); return }
   if (!dragging) return
+  window.pet.dragBeat()            // 告诉主进程「我还活着」，断了它自己收尾
   const dx = e.screenX - lastX
   lastX = e.screenX
-  const rot = Math.max(-9, Math.min(9, dx * 1.4))
-  canvas.style.transform = 'rotate(' + rot.toFixed(1) + 'deg)'
+  dragVX = dragVX * 0.55 + dx * 0.45   // 平滑一下，摆动才不会被单个抖动帧带飞
+})
+
+/**
+ * 结束拖拽的唯一出口。
+ * 正常松手、窗口失焦、指针被系统取消、主进程心跳超时兜底，全走这里，
+ * 保证 dragging / pressing 一定会被清掉，不会留下「幽灵抓握」。
+ */
+function finishDrag(cancelled) {
+  if (!dragging && !pressing) return
+  const wasDragging = dragging
+  dragging = false
+  pressing = false
+  holdFired = false
+  lifting = false                  // 放下：交给重力与落地压缩
+  dragVX = 0
+  clearTimeout(holdTimer)
+  canvas.style.transform = ''
+
+  if (wasDragging) {
+    window.pet.dragEnd()
+    // 松手 → 落地：给一点向下的速度和一次压缩，弹簧自己会「咚」一下再站住
+    V.sink += 30
+    V.sqY -= 3.0
+    V.sqX += 1.5
+    if (curState === 'crawl') window.pet.walkStop()
+  }
+}
+
+// 主进程发现心跳断了（比如鼠标在窗口外松开）→ 通知这边复位，别一直黏着光标
+window.pet.onDragCancel(() => {
+  if (dragging || pressing) finishDrag(true)
+})
+
+// 这些情况下鼠标肯定已经不在角色身上了，立刻收尾，绝不等 mouseup
+window.addEventListener('blur', () => { if (dragging) finishDrag(true) })
+window.addEventListener('pointercancel', () => finishDrag(true))
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && dragging) finishDrag(true)
 })
 
 window.addEventListener('mouseup', (e) => {
   if (e.button !== 0) return
-  if (!pressing) return
-  pressing = false
+  if (!pressing && !dragging) return
   clearTimeout(holdTimer)
 
   if (dragging) {
-    dragging = false
-    canvas.style.transform = ''
-    window.pet.dragEnd()
-    // 松手 → 落地：给一点向下的速度和一次压缩，弹簧自己会「咚」一下再站住
-    V.sink += 38
-    V.sqY -= 3.2
-    V.sqX += 1.6
-    if (curState === 'crawl') window.pet.walkStop()
+    finishDrag(false)
     return
   }
+  pressing = false
   if (holdFired) { holdFired = false; return }      // 摸头 / 趴下那次不算点击
   if (curState === 'sleep') { wakeUp(true); return } // 睡着的第一下只负责叫醒
 
@@ -1476,7 +1581,7 @@ window.addEventListener('mouseup', (e) => {
   if (Math.random() < 0.3) say('hello')
 })
 
-// ── 缩放：Ctrl+滚轮直接改，不用进任何菜单 ───────────────
+// ── 缩放：像手机那样，滚轮 / 双指捏合直接缩放，不用找按钮 ──
 let scaleSaveTimer = null
 function setScale(v, save) {
   const k = Math.max(0.55, Math.min(2.0, Math.round(v * 100) / 100))
@@ -1484,26 +1589,25 @@ function setScale(v, save) {
   applyScale(k)
   if (save !== false) {
     clearTimeout(scaleSaveTimer)
-    scaleSaveTimer = setTimeout(() => window.pet.setConfig({ scale: k }), 160)
+    scaleSaveTimer = setTimeout(() => window.pet.setConfig({ scale: k }), 60)
   }
 }
 
+// 滚轮直接缩放：在角色上滚动就是缩放，和手机双指捏合一个手感。
+// 触摸板捏合在 Electron 里就是 ctrl+wheel，所以两种都收。
+let wheelAcc = 0
 whaleWrap.addEventListener('wheel', (e) => {
-  if (!e.ctrlKey) return
   e.preventDefault()
-  setScale(curScale + (e.deltaY > 0 ? -0.05 : 0.05))
+  const dy = Math.abs(e.deltaY) > 0 ? e.deltaY : e.deltaX
+  // 触控板的高频小 delta 累加后再缩放，避免一次捏合被拆成几十级
+  wheelAcc += dy
+  if (Math.abs(wheelAcc) < 24) return
+  const step = wheelAcc > 0 ? -0.04 : 0.04
+  wheelAcc = 0
+  setScale(curScale + step)
 }, { passive: false })
 
-// 角色旁边那对 ＋／－（常驻，一眼能看见）
-sizeBtns.addEventListener('click', (e) => {
-  const b = e.target.closest('.szbtn')
-  if (!b) return
-  e.stopPropagation()
-  setScale(curScale + Number(b.dataset.step) / 100)
-  sound.click()
-})
-
-// 面板里的无级滑杆：拖动时舞台立刻变，窗口尺寸随后跟上（160ms 内的多次拖动合并成一次）
+// 面板里的无级滑杆：拖动时舞台立刻变，窗口尺寸随后跟上（180ms 内的多次拖动合并成一次）
 if (sizeRange) {
   sizeRange.addEventListener('input', () => setScale(Number(sizeRange.value) / 100))
   sizeRange.addEventListener('change', () => setScale(Number(sizeRange.value) / 100))
@@ -1553,9 +1657,12 @@ window.pet.onWalkEnd((info) => {
   if (info && info.edge && curState === 'crawl') {
     setTimeout(() => {
       if (curState === 'crawl' && !bubbleOpen && cfg.roam !== false) {
-        window.pet.walk(Math.random() < 0.5 ? -1 : 1, 1500 + Math.random() * 2000)
+        // 往屏幕里侧走：贴到哪边就往反方向爬
+        const midX = Math.round((screen.availWidth || window.screen.width) / 2)
+        crawlDir = (window.screenX + 130) > midX ? -1 : 1
+        window.pet.walk(crawlDir, 2000 + Math.random() * 2200)
       }
-    }, 700)
+    }, 600)
   }
 })
 
@@ -1617,6 +1724,7 @@ window.__petSound = () => {
 }
 window.__petBubbles = (n) => { spawnBubbles(n || 5); return bubbles.children.length }
 window.__petUnit = () => (lastSnapshot && lastSnapshot.unit) || 'cny'
+window.__petDragState = () => ({ pressing: pressing, dragging: dragging })
 window.__petSoundAll = () => {
   try {
     ;['click', 'open', 'close', 'happy', 'plop', 'wake', 'crawl', 'roll'].forEach((k) => sound[k]())

@@ -270,14 +270,16 @@ module.exports = async function runSelfTest(win, ctx) {
     await wait(600)
 
     // ── 11b. 新增行为：睡觉 / 逐帧运动 / 真的走起来 ──────
+    await exec(`window.pet.dragEnd()`)
     await exec(`window.__petSetState('sleep')`)
-    await wait(1400)
+    await wait(1600)
     const sleepSt = await exec(`({
       state: window.__petState().state,
       z: document.getElementById('zzz').children.length,
       cls: document.getElementById('whaleWrap').className
     })`)
-    push('会趴着睡着并冒出 Zzz', sleepSt.state === 'sleep' && sleepSt.z > 0, 'z=' + sleepSt.z + ' cls="' + sleepSt.cls + '"')
+    push('会趴着睡着并冒出 Zzz', sleepSt.state === 'sleep' && sleepSt.z > 0,
+      'state=' + sleepSt.state + ' z=' + sleepSt.z + ' cls="' + sleepSt.cls + '"')
     await exec(`window.__petSetState('stand')`)
     await wait(700)
 
@@ -298,6 +300,44 @@ module.exports = async function runSelfTest(win, ctx) {
     await wait(300)
     push('爬行时窗口真的在桌面上移动（跨屏滑动）', Math.abs(posAfter.x - posBefore.x) > 8,
       'x ' + posBefore.x + ' → ' + posAfter.x)
+
+    // ── 11b. 拖拽：真的按下并移动，松手后状态必须干净 ──
+    await exec(`window.pet.dragEnd()`)
+    await wait(200)
+    await exec(`(() => {
+      const w = document.getElementById('whaleWrap')
+      const r = w.getBoundingClientRect()
+      const o = { bubbles: true, cancelable: true, button: 0, screenX: 600, screenY: 600 }
+      w.dispatchEvent(new MouseEvent('mousedown', Object.assign({}, o, {
+        clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height * 0.7)
+      })))
+      window.dispatchEvent(new MouseEvent('mousemove', Object.assign({}, o, {
+        screenX: 660, clientX: Math.round(r.left + r.width / 2) + 40, clientY: Math.round(r.top + r.height * 0.7)
+      })))
+      return true
+    })()`)
+    await wait(400)
+    const midDrag = await exec(`window.__petDragState()`)
+    push('按住并移动会进入拖拽态', midDrag.dragging === true && midDrag.pressing === true, JSON.stringify(midDrag))
+    await exec(`window.dispatchEvent(new MouseEvent('mouseup', {
+      bubbles: true, cancelable: true, button: 0, screenX: 660, screenY: 600, clientX: 120, clientY: 300
+    }))`)
+    await wait(600)
+    const endDragState = await exec(`window.__petDragState()`)
+    push('松手后拖拽状态立刻清干净（不会黏在光标上）',
+      endDragState.dragging === false && endDragState.pressing === false, JSON.stringify(endDragState))
+
+    // 事件链断掉（只发起、不发心跳）→ 主进程必须自己收尾，窗口不能一直跟着光标
+    await exec(`window.pet.dragStart()`)
+    await wait(1300)                       // 700ms 心跳超时 + 缓冲
+    const dragPos1 = win.getBounds()
+    await wait(500)
+    const dragPos2 = win.getBounds()
+    const frozen = dragPos1.x === dragPos2.x && dragPos1.y === dragPos2.y
+    push('拖拽断线后窗口会自己停住（不会永远跟着鼠标）', frozen,
+      'x/y ' + dragPos1.x + ',' + dragPos1.y + ' → ' + dragPos2.x + ',' + dragPos2.y)
+    await exec(`window.pet.dragEnd()`)
+    await wait(200)
 
     // ── 11c. WorkBuddy 档位：显示积分，不冒充 DeepSeek 余额 ──
     await exec(`window.pet.setConfig({ target: 'wb' })`)

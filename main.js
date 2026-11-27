@@ -657,6 +657,8 @@ function createWindow() {
 
 ipcMain.on('window:set-ignore-mouse', (_e, ignore) => {
   if (!win) return
+  // 拖拽期间绝不允许穿透：一旦穿透就收不到 mouseup，窗口会一直黏在光标上
+  if (dragOffset) ignore = false
   if (ignore) win.setIgnoreMouseEvents(true, { forward: true })
   else win.setIgnoreMouseEvents(false)
 })
@@ -678,26 +680,42 @@ ipcMain.on('ui:show-menu', () => {
 })
 
 // ── 拖拽（主进程轮询光标，避免鼠标移出窗口后丢事件）──────
+/**
+ * 这里踩过一个很坑的坑（用户现场反馈「卡住了，一直跟着鼠标动，放也放不下」）：
+ *   窗口跟着光标跑 → 光标相对窗口的位置变了 → 渲染层的命中检测判定「光标不在角色上」
+ *   → 打开鼠标穿透 → 页面再也收不到 mouseup → drag 定时器永远停不下来。
+ * 所以现在有三道保险：
+ *   ① 拖拽期间，主进程直接拒掉穿透请求（渲染层写错也穿不了）
+ *   ② 渲染层每帧发心跳，超过 700ms 没心跳说明事件链断了，主进程自己收尾
+ *   ③ 每帧都 clamp 到显示器工作区内，怎么甩都不会被拖到屏幕外面去
+ */
 let dragTimer = null
 let dragOffset = null
+let dragLastBeat = 0
 
-ipcMain.on('drag:start', () => {
-  if (!win) return
-  const cursor = screen.getCursorScreenPoint()
-  const [wx, wy] = win.getPosition()
-  dragOffset = { dx: cursor.x - wx, dy: cursor.y - wy }
-  if (dragTimer) clearInterval(dragTimer)
-  dragTimer = setInterval(() => {
-    if (!win || !dragOffset) return
-    const c = screen.getCursorScreenPoint()
-    win.setPosition(c.x - dragOffset.dx, c.y - dragOffset.dy)
-  }, 16)
-})
+/** 把窗口夹在显示器工作区内：至少留 35% 可见，防止「拖丢了」 */
+function clampToScreen(x, y) {
+  if (!win || win.isDestroyed()) return { x, y }
+  const b = win.getBounds()
+  const display = screen.getDisplayNearestPoint({
+    x: Math.round(x + b.width / 2),
+    y: Math.round(y + b.height / 2)
+  })
+  const wa = display.workArea
+  const keepX = Math.round(b.width * 0.35)
+  const keepY = Math.round(b.height * 0.45)
+  return {
+    x: Math.max(wa.x - b.width + keepX, Math.min(wa.x + wa.width - keepX, Math.round(x))),
+    y: Math.max(wa.y, Math.min(wa.y + wa.height - keepY, Math.round(y)))
+  }
+}
 
-ipcMain.on('drag:end', () => {
+/** 结束拖拽：不传 cancel 就是用户正常松手 */
+function endDrag(cancel) {
+  const wasDragging = !!dragOffset
   if (dragTimer) { clearInterval(dragTimer); dragTimer = null }
   dragOffset = null
-  if (!win) return
+  if (!win || win.isDestroyed()) return
 
   const b = win.getBounds()
   let ax = b.x + b.width      // 记住右下角，切换两档尺寸时位置不会漂
@@ -706,7 +724,7 @@ ipcMain.on('drag:end', () => {
   // 贴边吸附：松手时离屏幕边缘够近就吸过去，省得每次都要对准
   const display = screen.getDisplayNearestPoint({ x: Math.round(ax - 1), y: Math.round(ay - 1) })
   const wa = display.workArea
-  const SNAP = 26
+  const SNAP = 14
   if (Math.abs(ax - (wa.x + wa.width)) <= SNAP) ax = wa.x + wa.width
   else if (Math.abs(b.x - wa.x) <= SNAP) ax = wa.x + b.width
   if (Math.abs(ay - (wa.y + wa.height)) <= SNAP) ay = wa.y + wa.height
@@ -716,7 +734,34 @@ ipcMain.on('drag:end', () => {
   config.ay = ay
   saveConfig()
   applyBounds(expanded)       // 立刻贴过去，别等下次拖动
+
+  // 事件链断了才需要通知渲染层把 dragging 状态清掉，不然它会以为还捏在手里
+  if (cancel && wasDragging) {
+    try { win.webContents.send('pet:drag-cancel') } catch { /* 忽略 */ }
+  }
+}
+
+ipcMain.on('drag:start', () => {
+  if (!win) return
+  const cursor = screen.getCursorScreenPoint()
+  const [wx, wy] = win.getPosition()
+  dragOffset = { dx: cursor.x - wx, dy: cursor.y - wy }
+  dragLastBeat = Date.now()
+  if (walkTimer) walkStop(false)          // 拎起来就别自己走了
+  if (dragTimer) clearInterval(dragTimer)
+  dragTimer = setInterval(() => {
+    if (!win || win.isDestroyed() || !dragOffset) return
+    if (Date.now() - dragLastBeat > 900) { endDrag(true); return }   // ② 兜底收尾
+    const c = screen.getCursorScreenPoint()
+    const pos = clampToScreen(c.x - dragOffset.dx, c.y - dragOffset.dy)  // ③ 不许拖出屏幕
+    win.setPosition(pos.x, pos.y)
+  }, 16)
 })
+
+// 渲染层的心跳：只要还在拖，每来一次事件就续命
+ipcMain.on('drag:beat', () => { if (dragOffset) dragLastBeat = Date.now() })
+
+ipcMain.on('drag:end', () => endDrag(false))
 
 // ── 走动：真的把窗口沿桌面底部挪过去 ──────────────────────
 /**
@@ -743,7 +788,7 @@ function walkStart(dir, ms) {
   if (expanded) return                      // 面板开着别乱跑，会跟气泡抢位置
   if (walkTimer) return
   const d = dir >= 0 ? 1 : -1
-  const step = 2.1 * scaleFactor()
+  const step = 4.4 * scaleFactor()
   const until = Date.now() + Math.max(200, Math.min(12000, Number(ms) || 2000))
   walkTimer = setInterval(() => {
     if (!win || win.isDestroyed() || expanded) { walkStop(); return }
@@ -779,14 +824,16 @@ ipcMain.on('pet:walk-stop', () => walkStop())
 // ── 数据 IPC ────────────────────────────────────────────────
 ipcMain.handle('data:get', async () => getSnapshot())
 ipcMain.handle('config:get', () => ({ ...config }))
-ipcMain.handle('config:set', async (_e, patch) => {
+ipcMain.handle('config:set', (_e, patch) => {
   // 走 updateConfig：存盘 + 刷新托盘 + 通知界面 + 按新尺寸重排窗口
   updateConfig(patch)
-  // 换连接目标 / 改手填积分 → 立刻重新取一次数，别让面板挂着上一家的旧数字
+  // 换连接目标 / 改手填积分 → 重新取一次数，别让面板挂着上一家的旧数字。
+  // 注意：这里不能 await —— 取数要走网络，一旦等它，界面切档会卡住半秒以上。
   if (patch && ('target' in patch || 'wbCredits' in patch || 'wbCreditsAt' in patch)) {
-    if (win && !win.isDestroyed()) {
+    setTimeout(async () => {
+      if (!win || win.isDestroyed()) return
       try { win.webContents.send('data:update', await getSnapshot()) } catch { /* 忽略 */ }
-    }
+    }, 0)
   }
   return { ...config }
 })

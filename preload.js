@@ -20,6 +20,8 @@ contextBridge.exposeInMainWorld('pet', {
   setExpanded: (next) => ipcRenderer.send('window:set-expanded', next),
   dragStart: () => ipcRenderer.send('drag:start'),
   dragEnd: () => ipcRenderer.send('drag:end'),
+  dragBeat: () => ipcRenderer.send('drag:beat'),
+  onDragCancel: (cb) => ipcRenderer.on('pet:drag-cancel', () => cb()),
   onCollapse: (cb) => ipcRenderer.on('ui:collapse', () => cb()),
   // 把面板实际高度报给主进程，窗口跟着长，气泡永远不被裁
   setPanelHeight: (h) => ipcRenderer.send('ui:panel-height', h),

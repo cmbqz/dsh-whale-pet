@@ -79,19 +79,13 @@ fs.mkdirSync(OUT_DIR, { recursive: true })
 console.log('复制 Electron 运行时…')
 copyDir(ELECTRON_DIST, OUT_DIR, (name, full) => {
   // 精简：多余语言包、默认应用壳、调试符号
-  if (path.basename(full) === 'locales') return true       // 目录本身要，里面的文件下面再筛
+  if (path.basename(full) === 'locales') return true       // 目录本身要，里面的文件按白名单筛
+  // 语言包在复制阶段就过滤掉：事后循环 unlink 会被安全策略当成批量删除拦下来
+  if (path.basename(path.dirname(full)) === 'locales') return KEEP_LOCALES.has(name)
   if (name === 'default_app.asar') return false
   if (name.endsWith('.pdb')) return false
   return true
 })
-
-// locales 单独筛
-const localesDir = path.join(OUT_DIR, 'locales')
-if (fs.existsSync(localesDir)) {
-  for (const f of fs.readdirSync(localesDir)) {
-    if (!KEEP_LOCALES.has(f)) fs.unlinkSync(path.join(localesDir, f))
-  }
-}
 
 // 主程序改名
 const exeSrc = path.join(OUT_DIR, 'electron.exe')
