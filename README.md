@@ -92,7 +92,7 @@
 
 ### 方式一：下绿色版（推荐，不用装任何东西）
 
-去 [Releases](../../releases) 下载 `DSH鲸鱼桌宠-win64.zip`，解压到任意目录，双击 `DSH鲸鱼桌宠.exe`。
+去 [Releases](../../releases) 下载 `DSH-whale-pet-win64.zip`（141 MB），解压到任意目录，双击里面的 `DSH鲸鱼桌宠.exe`。
 
 不需要装 Node、不需要装依赖、不写注册表。想卸载就退出后删掉文件夹。
 
