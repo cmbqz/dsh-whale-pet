@@ -673,7 +673,7 @@ module.exports = async function runSelfTest(win, ctx) {
       const all = window.__petLangs()
       const miss = []
       for (const l of all) {
-        for (const k of ['hello', 'low', 'pat', 'patFace', 'patHand', 'patFoot', 'annoyed', 'bored', 'sleepy', 'struggle', 'state']) {
+        for (const k of ['hello', 'low', 'pat', 'patFace', 'patHand', 'patFoot', 'annoyed', 'bored', 'sleepy', 'tired', 'struggle', 'state']) {
           if (!window.__petPool(l, k).length) miss.push(l + '.' + k)
         }
       }
@@ -825,6 +825,42 @@ module.exports = async function runSelfTest(win, ctx) {
     push('挤压速度失控时姿态会被夹住（不会压成一扁一片）',
       Math.abs(clamp.sqY) >= 0.6 && Math.abs(clamp.sqX) >= 0.55 && Math.abs(clamp.sqX) <= 1.7,
       'sqY=' + clamp.sqY + ' sqX=' + clamp.sqX + ' 拦截=' + clamp.clamps + ' 次')
+    // ── 15. 「余额不影响使用」铁律 + 疲惫层 ────────────────
+    // 甲方明令：钱不够只许它嘴上说一句，不许降级外观、动作、速度、互动。
+    const balPolicy = await exec(`(() => {
+      const whale = document.getElementById('whale')
+      // 同样工作量，只改余额：疲惫值必须一模一样（余额不许参与计算）
+      const base = { todayUsage: 4, dailyBudget: 5, turnCount: 20, peak: true,
+        lastTurn: { at: Date.now() }, day: '2026-11-28' }
+      const rich = window.__petFatigueOf(Object.assign({}, base, { balance: 100, lowBalanceWarn: 2 }))
+      const poor = window.__petFatigueOf(Object.assign({}, base, { balance: 0.2, lowBalanceWarn: 2 }))
+      return { sad: String(whale.className).split(/\\s+/).includes('sad'), rich, poor }
+    })()`)
+    push('余额不足不给角色挂「变灰/降级」状态', balPolicy.sad === false,
+      'whale 的 class ' + (balPolicy.sad ? '含 sad（不该有）' : '无 sad 状态类'))
+    push('余额高低不影响疲惫值（只由工作量说话）', Math.abs(balPolicy.rich - balPolicy.poor) < 1e-9,
+      '有钱 ' + balPolicy.rich.toFixed(3) + ' / 没钱 ' + balPolicy.poor.toFixed(3))
+
+    const fat = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      window.__petSetFatigue(0.9)
+      const set = window.__petFatigue()
+      window.__petAction('yawn'); await w(140)
+      const a1 = window.__petLastAccent().name
+      window.__petAction('rubEyes'); await w(140)
+      const a2 = window.__petLastAccent().name
+      // 摸头回血：走的是「摸到头顶」同一条记账路径
+      window.__petSetFatigue(0.9)
+      const before = window.__petFatigue().v
+      const after = window.__petBump('head').v
+      window.__petSetFatigue(0)
+      return { v: set.v, a1, a2, before, after }
+    })()`)
+    push('疲惫值可注入也可读回（0~1 有界）', Math.abs(fat.v - 0.9) < 0.02, '读回 ' + fat.v.toFixed(2))
+    push('疲惫时能播「打哈欠/揉眼睛」两个专属动作',
+      fat.a1 === 'yawn' && fat.a2 === 'rubEyes', '依次播到 ' + fat.a1 + ' / ' + fat.a2)
+    push('摸头能把疲惫值往回拉（照顾它=回血）', fat.after < fat.before - 0.02,
+      '摸头前 ' + fat.before.toFixed(2) + ' → 摸头后 ' + fat.after.toFixed(2))
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
   } finally {

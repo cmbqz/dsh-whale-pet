@@ -1032,10 +1032,13 @@ function resolveProfile(id) {
 async function getSnapshot() {
   const p = activeProfile()
   const stamp = { profile: p.id, profileName: p.name, profileKind: p.kind }
+  // 峰谷是「时钟事实」，跟读的是哪个账本无关：桌宠的作息和面板的倒计时都要它。
+  // （原来只有 DSH 档带 peak，WB / 自定义档永远显示「谷」，疲惫层也就永远不涨）
+  const clock = pricingState()
 
-  if (p.kind === 'wb') return { ...(await getWorkBuddySnapshot(p)), ...stamp }
-  if (p.kind === 'custom') return { ...getCustomSnapshot(p), ...stamp }
-  return { ...(await getDshSnapshot()), ...stamp }
+  if (p.kind === 'wb') return { ...(await getWorkBuddySnapshot(p)), ...clock, ...stamp }
+  if (p.kind === 'custom') return { ...getCustomSnapshot(p), ...clock, ...stamp }
+  return { ...(await getDshSnapshot()), ...clock, ...stamp }
 }
 
 async function getDshSnapshot() {
@@ -1301,6 +1304,12 @@ function createWindow() {
           if (mode === 'roll') {
             await win.webContents.executeJavaScript(`window.__petAction('roll')`)
             await new Promise((r) => setTimeout(r, 500))
+          }
+          // 疲惫动作：截中间帧，核对「打哈欠 / 揉眼睛」有没有把身体拧变形
+          if (mode === 'yawn' || mode === 'rubEyes') {
+            await win.webContents.executeJavaScript(
+              `window.__petSetFatigue(0.9); window.__petAction('${mode}')`)
+            await new Promise((r) => setTimeout(r, 900))
           }
           if (wantOpen) {
             const fn = mode === 'detail' ? '__petOpenDetail' : '__petOpen'

@@ -709,6 +709,7 @@ const I18N = {
     annoyed: ['再摸就翻脸了', '烦不烦呀', '我生气了', '不理你了…才怪'],
     bored: ['好无聊…', '你都不看我一眼', '要不我爬两圈？'],
     sleepy: ['好困…', '这个点还不睡？', '我先眯一会儿'],
+    tired: ['今天活儿不少…', '眼睛快睁不开了', '哈啊——', '忙完这阵我歇会儿', '有点撑不住了'],
     struggle: ['放我下来！', '喂喂喂——', '悬空好晕', '再不放我就挣扎了'],
     lazy: ['有点困…', '发会儿呆', '嗯…'],
     peak: ['现在高峰价，不急就等会儿'],
@@ -733,6 +734,7 @@ const I18N = {
     annoyed: ["Touch me again and I'm done", "You're annoying", "I'm mad now", "Not talking to you… kidding"],
     bored: ['So bored…', "You haven't looked at me once", 'Should I crawl around?'],
     sleepy: ['So sleepy…', "You're still up?", 'Let me nap a bit'],
+    tired: ['Busy day today…', "Can't keep my eyes open", 'Yaaawn—', 'I will rest after this one', 'Running on fumes'],
     struggle: ['Put me down!', 'Hey hey hey—', 'Dangling makes me dizzy', 'I will struggle!'],
     lazy: ['A bit sleepy…', 'Spacing out', 'Mm…'],
     peak: ['Peak pricing now — wait if you can'],
@@ -757,6 +759,7 @@ const I18N = {
     annoyed: ['もう触ったら怒るよ', 'しつこいなあ', '怒った', '無視する…なんてね'],
     bored: ['ひま…', '全然見てくれない', 'ちょっと歩いてこようかな'],
     sleepy: ['ねむい…', 'こんな時間まで起きてるの？', 'ちょっと寝るね'],
+    tired: ['今日はよく働いた…', '目が開かない', 'ふあぁ…', 'これが終わったら休むね', 'もう限界かも'],
     struggle: ['おろして！', 'ちょっとちょっと—', '宙づりは酔う', '暴れるよ！'],
     lazy: ['ちょっと眠い…', 'ぼーっとしてる', 'ん…'],
     peak: ['今はピーク価格、急ぎじゃなければ待って'],
@@ -1003,6 +1006,9 @@ function touchMood(zone) {
   if (zone === 'head') {
     mood.pet += gap < 700 ? 0.6 : 1.4      // 连着猛摸，收益递减
     mood.annoy = Math.max(0, mood.annoy - 1.2)
+    // 摸头也是「照顾它」：从疲惫里拉回来一点（这就是养成闭环的雏形）
+    fatigue.v = clamp01(fatigue.v - 0.08)
+    fatigue.target = clamp01(fatigue.target - 0.08)
   } else if (zone === 'face') {
     mood.pet += 0.4
     mood.annoy += gap < 1200 ? 2.2 : 0.8
@@ -1067,6 +1073,54 @@ function moodBiasedNext(name) {  if (curMood === 'annoyed') {
   return name
 }
 
+/**
+ * 疲惫层：只由「真实工作量」驱动，余额一概不参与。
+ * 四个输入全来自账本快照，所以它是可解释的——累了就是因为今天真的忙：
+ *   ① 今日花费 / 日预算   ② 高峰在岗累计时长
+ *   ③ 今日对话轮数       ④ 最近 20 分钟内刚干完活
+ */
+const FATIGUE_WINDOW_MS = 75 * 1000      // 两个疲惫动作之间至少隔这么久
+const fatigue = { v: 0, target: 0, dutySec: 0, dayKey: '', lastNudgeAt: 0 }
+
+const clamp01 = (x) => (x < 0 ? 0 : x > 1 ? 1 : x)
+
+function fatigueTargetOf(d) {
+  if (!d) return 0
+  const budget = Number(d.dailyBudget) || 0
+  const spend = budget > 0 && typeof d.todayUsage === 'number' ? clamp01(d.todayUsage / budget) : 0
+  const duty = clamp01(fatigue.dutySec / (3 * 3600))
+  const work = clamp01((Number(d.turnCount) || 0) / 25)
+  let warm = 0
+  if (d.lastTurn && d.lastTurn.at) {
+    const mins = (Date.now() - Number(d.lastTurn.at)) / 60000
+    if (isFinite(mins) && mins >= 0) warm = mins < 20 ? clamp01(1 - mins / 20) : 0
+  }
+  return clamp01(0.40 * spend + 0.25 * duty + 0.20 * work + 0.15 * warm)
+}
+
+/** 每帧推进：在岗时长累计 + 向目标值缓动（25 秒时间常数，变化看得见但不突跳） */
+function stepFatigue(dt) {
+  const k = lastSnapshot && lastSnapshot.day ? String(lastSnapshot.day) : ''
+  if (k && k !== fatigue.dayKey) {
+    if (fatigue.dayKey) fatigue.dutySec = 0     // 换天清零
+    fatigue.dayKey = k
+  }
+  if (lastSnapshot && lastSnapshot.peak) fatigue.dutySec += dt
+  fatigue.target = fatigueTargetOf(lastSnapshot)
+  fatigue.v += (fatigue.target - fatigue.v) * Math.min(1, dt / 25)
+  fatigue.v = clamp01(fatigue.v)
+}
+
+/** 累了就不爱动，但「爬」是主要互动，压得比情绪层轻 */
+function fatigueBiasedNext(name) {
+  const f = fatigue.v
+  if (f < 0.45) return name
+  if (name === 'stretch') return Math.random() < 0.6 ? 'prone' : name
+  if (name === 'crawl' && Math.random() < (f - 0.35) * 0.9) return 'prone'
+  if (f > 0.82 && name !== 'sleep' && Math.random() < 0.45) return 'sleep'
+  return name
+}
+
 let curState = null
 let stateTimer = null
 let clock = 0
@@ -1092,14 +1146,13 @@ function scheduleNext() {
     // 面板开着、或者刚被摸过，就先安分待着，别在你看数据的时候满地爬
     if (bubbleOpen || Date.now() - lastInteractAt < 2500) { scheduleNext(); return }
     let next = weightedNext(b.next)
-    // 余额见底时确实会蔫，但「爬」是它跟人的主要互动，压太狠就变成一块石头了。
-    // 所以只压伸懒腰，爬行不动（原来是 60% 概率把 crawl 也改成 prone）。
-    const low = lastSnapshot && typeof lastSnapshot.balance === 'number' &&
-      typeof lastSnapshot.lowBalanceWarn === 'number' &&
-      lastSnapshot.balance <= lastSnapshot.lowBalanceWarn
-    if (low && next === 'stretch' && Math.random() < 0.5) next = 'prone'
+    // 铁律：余额高低一律不影响它怎么动。动作库、走动频率、互动反应都只看「心情」，
+    // 跟钱包无关——没钱是主人的事，不该让它变成一块石头。
+    // （旧逻辑在这里按 lowBalanceWarn 把 stretch 改成 prone，已移除）
     // 情绪层再压一道：烦了不爱动，无聊了就想爬
     next = moodBiasedNext(next)
+    // 疲惫层再压一道：今天真的忙，它就多趴多睡（纯由工作量驱动，跟余额无关）
+    next = fatigueBiasedNext(next)
     // 在屏幕上走太远会跑出视野，隔一段时间自己走回来
     enterState(next, true)
   }, (lo + Math.random() * (hi - lo)) * 1000)
@@ -1191,8 +1244,8 @@ function stopZzz() {
 }
 
 // ── 一次性动作：参数时间轴（有预备、有跟随、有回弹）──────
-const ACCENTS = ['squish', 'hop', 'spin', 'sway', 'roll', 'wake', 'joy', 'glance', 'tiptoe', 'scratch']
-const ACCENT_MS = { squish: 340, hop: 620, spin: 900, sway: 1200, roll: 1100, wake: 520, joy: 1100, glance: 1500, tiptoe: 980, scratch: 1700 }
+const ACCENTS = ['squish', 'hop', 'spin', 'sway', 'roll', 'wake', 'joy', 'glance', 'tiptoe', 'scratch', 'yawn', 'rubEyes']
+const ACCENT_MS = { squish: 340, hop: 620, spin: 900, sway: 1200, roll: 1100, wake: 520, joy: 1100, glance: 1500, tiptoe: 980, scratch: 1700, yawn: 1900, rubEyes: 2100 }
 
 const easeInOut = (p) => (p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2)
 
@@ -1260,6 +1313,25 @@ const ACCENT_FN = {
       ry: 9 * s, shiftX: -2.2 * s, sink: 1.4 * s
     }
   },
+  // 打哈欠：先吸一口气把身子撑起来、头往后仰，再一口气塌回去（收尾带回弹）
+  yawn: (p) => {
+    const up = p < 0.42 ? easeInOut(p / 0.42) : 1 - easeInOut(Math.min(1, (p - 0.42) / 0.58))
+    const tremble = Math.sin(p * Math.PI * 11) * 0.9 * up
+    return {
+      sink: -6 * up, sqY: 1 + 0.055 * up, sqX: 1 - 0.03 * up,
+      rx: -6.5 * up, lean: tremble, ry: 2.2 * up
+    }
+  },
+  // 揉眼睛：像打瞌睡一样点三下头，身子跟着往下缩，手在脸侧蹭（用横摆代替）
+  rubEyes: (p) => {
+    const s = Math.sin(p * Math.PI)
+    const nod = Math.sin(p * Math.PI * 6)
+    return {
+      rx: 7 * s + 3.2 * nod * s,
+      sink: 2.4 * s, sqY: 1 - 0.035 * s, sqX: 1 + 0.02 * s,
+      shiftX: 1.3 * Math.sin(p * Math.PI * 3) * s, lean: 1.4 * s
+    }
+  },
   // 打滚：改成「跳起来翻一个跟头」。
   // 原来是绕脚底原地匀速 360°——那一圈像钟表指针，而且转到一半人整个钻进桌面里，
   // 所以看着「很人机」。现在：蹲一下蓄力 → 弹起来 → 空中翻 → 落地压一下。
@@ -1303,8 +1375,8 @@ let lastAccent = { name: '', at: 0 }   // 最近一次小动作，自检判「�
 function playAccent(name, ms) {
   const fn = ACCENT_FN[name]
   if (!fn) return
-  // 记一笔「刚才做了什么」：class 会被「余额不足」这类常驻状态覆盖成 sad，
-  // 光看 class 判不出「这一下到底有没有反应」，所以单独留时间戳给自检用
+  // 记一笔「刚才做了什么」：class 只保留「当前这一个动作」，
+  // 所以光看 class 判不出「这一下到底有没有反应」，单独留时间戳给自检用
   lastAccent = { name, at: performance.now() }
   // 类名只作为「正在做什么」的标记（自检与调试用），视觉由 ACCENT_FN 驱动
   canvas.classList.remove(...ACCENTS)
@@ -1520,6 +1592,8 @@ function frameStep(now) {
   safePose()                              // 夹住形变范围，杜绝「压成一张纸」
   // 旋转走直连：弹簧追角度会在结束时「回弹倒转」，看起来像被弹回去
   P.spin = spinTarget
+  // 疲惫值每帧缓动（在岗累计 + 向目标收敛），只影响它想不想动，不影响功能
+  stepFatigue(dt)
 
   // ④' 走动 ↔ 停住 时换帧组（侧身走路 ↔ 原地爬）。
   //     放在这里每帧校正，是因为 enterState 里先 setPose 再改 walking，
@@ -1703,7 +1777,8 @@ function render(data) {
     ? (typeof data.balance === 'number' ? String(Math.round(data.balance)) : '—')
     : money(data.balance)
   elBalance.classList.toggle('danger', lowBalance)
-  canvas.classList.toggle('sad', lowBalance)
+  // 刻意不给角色加任何「没钱就变灰/变小」的状态类：
+  // 余额只影响它嘴上说什么，动作库、速度、互动反应一律照常。
   lblBalance.textContent = isCredit ? '积分' : '余额'
   chipCoin.textContent = isCredit ? '分' : '¥'
 
@@ -2753,9 +2828,16 @@ function scheduleIdleAction() {
     if (!bubbleOpen && Date.now() - lastInteractAt > 12000) {
       // 站着才抖一下；趴着/躺着/睡着就安安稳稳待着，别一直抽（一直在抽最假）
       if (curState === 'stand') {
+        // 累了优先：打哈欠 / 揉眼睛（疲劳来自真实工作量，不来自余额）
+        const tiredDue = fatigue.v >= 0.50 &&
+          performance.now() - fatigue.lastNudgeAt > FATIGUE_WINDOW_MS
         // 站着发呆时的下意识小动作：张望 / 踮脚 / 挠头 / 晃 / 蹦 / 说话 / 伸懒腰
         const r = Math.random()
-        if (r < 0.26) playAccent('glance')
+        if (tiredDue && r < 0.32) {
+          fatigue.lastNudgeAt = performance.now()
+          playAccent(fatigue.v > 0.72 ? 'rubEyes' : 'yawn')
+          if (Math.random() < 0.65) say('tired')
+        } else if (r < 0.26) playAccent('glance')
         else if (r < 0.44) playAccent('tiptoe')
         else if (r < 0.58) playAccent('scratch')
         else if (r < 0.72) playAccent('sway')
@@ -3030,6 +3112,20 @@ window.__petMood = () => ({ mood: curMood, pet: mood.pet, annoy: mood.annoy, bor
 window.__petLastAccent = () => ({ name: lastAccent.name, at: lastAccent.at })
 // 视线：自检要确认「鼠标在右边 → 它往右转」，以及姿态安全阀有没有生效
 window.__petGaze = () => ({ gazeX, gazeY, ry: P.ry, rx: P.rx, cursor: cursorPt, clamps: poseClampCount })
+
+// 疲惫层：自检要能直接读、直接设，也要能验证「余额不影响疲惫」
+window.__petFatigue = () => ({
+  v: fatigue.v, target: fatigue.target, dutySec: fatigue.dutySec,
+  fromData: fatigueTargetOf(lastSnapshot)
+})
+window.__petSetFatigue = (v) => {
+  fatigue.v = clamp01(Number(v) || 0)
+  fatigue.target = fatigue.v
+  return { v: fatigue.v }
+}
+window.__petFatigueOf = (snap) => fatigueTargetOf(snap)
+// 自检用：直接走「摸到某个部位」的记账路径，省得去猜像素坐标
+window.__petBump = (zone) => { touchMood(zone); return { v: fatigue.v, target: fatigue.target } }
 // 自检用：直接把「光标在哪」钉死，验证左右转头方向对不对（不用真的动你的鼠标）
 window.__petCursor = (x, y) => { cursorPt = { x, y }; return cursorPt }
 // 自检用：往弹簧里灌一个极端冲量，验证安全阀真的会拦住（复现「压成一坨」那条路）

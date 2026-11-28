@@ -122,7 +122,8 @@ html, body {
 /* ── 互动动作 ────────────────────────────────────────── */
 /* 动作类只作为「正在做什么」的标记留在 className 上（自检和调试要用），
    真正的形变由 JS 参数时间轴驱动，避免 CSS animation 覆盖 canvas 的逐帧重绘。 */
-#whale.sad { filter: saturate(0.86) brightness(0.985); }
+/* 注意：这里刻意没有「余额不足 → 变灰」的样式。
+   钱不够是主人的事，不该让它看起来像快坏掉了；余额只影响它嘴上说什么。 */
 
 /* 睡觉时整体压暗一点点，像真的睡着了 */
 #whaleWrap.asleep { filter: drop-shadow(0 6px 12px rgba(43, 58, 103, 0.16)) brightness(0.97) saturate(0.94); }
