@@ -153,7 +153,9 @@ const sound = {
 }
 
 // ── 抠图 ────────────────────────────────────────────────
-function cutoutWhiteBackground(img) {
+/** 抠白底。opts.crop=false 时保留原图尺寸与坐标（多帧皮套必须这样，否则切帧会跳） */
+function cutoutWhiteBackground(img, opts) {
+  const doCrop = !opts || opts.crop !== false
   const w = img.naturalWidth
   const h = img.naturalHeight
   const work = document.createElement('canvas')
@@ -228,7 +230,7 @@ function cutoutWhiteBackground(img) {
       }
     }
   }
-  if (maxX < 0) return work
+  if (!doCrop || maxX < 0) return work
 
   const pad = 4
   minX = Math.max(0, minX - pad)
@@ -264,8 +266,40 @@ let spriteOX = 0           // 贴图在画布里的左上角（设备像素）
 let spriteOY = 0
 let slackX = 0             // 左右各留多少空可以弯，弯过头会撞到画布边缘
 
-function buildSprite() {
-  if (!cutSource) return
+// ── 皮套：帧图 / 缩放 / 播放 ────────────────────────────────
+/**
+ * 皮套（skin）是一组「姿势名 → 帧图」的集合，来自 skins/<id>/skin.json。
+ *
+ * 两种皮套都支持，同一套渲染路径：
+ *   单帧皮套：每个姿势只有一张图 → 动作全靠下面 24 条横带的变形做（旧素材的活法）
+ *   多帧皮套：每个姿势多张图 → 按 fps 循环切帧，切帧时仍在做变形叠加
+ * 也就是说「真姿势」和「物理感」不互斥：帧负责形状，弹簧负责惯性。
+ *
+ * 所有帧共用同一个缩放比（按全皮套最大尺寸算），
+ * 否则每帧抠图边界不一样，切帧时角色会突然变大变小、上下跳。
+ */
+let skinMeta = null
+let skinClips = {}          // clip -> [已抠好未缩放的 canvas]
+let skinMax = { w: 0, h: 0 }
+let tintFilter = ''         // 配色变体：'hue-rotate(32deg) saturate(1.18)…'
+let curClipName = 'stand'
+let clipFrame = 0
+let clipT = 0
+const spriteCache = new Map()   // 'clip#idx' -> { canvas, w, h, ox, oy, slack }
+
+function buildTintFilter(tint) {
+  if (!tint || typeof tint !== 'object') return ''
+  const parts = []
+  if (isFinite(tint.hue) && tint.hue) parts.push('hue-rotate(' + tint.hue + 'deg)')
+  if (isFinite(tint.sat) && tint.sat !== 1) parts.push('saturate(' + tint.sat + ')')
+  if (isFinite(tint.bright) && tint.bright !== 1) parts.push('brightness(' + tint.bright + ')')
+  if (isFinite(tint.contrast) && tint.contrast !== 1) parts.push('contrast(' + tint.contrast + ')')
+  return parts.join(' ')
+}
+
+/** 把当前皮套所有帧按目标分辨率重建一遍（缩放变了、换皮了都要重来） */
+function buildSprites() {
+  if (!skinMax.w || !skinMax.h) return
   const dpr = (window.devicePixelRatio || 1) * curScale
   const cssW = canvas.clientWidth || 174
   const cssH = canvas.clientHeight || 240
@@ -274,24 +308,57 @@ function buildSprite() {
   const W = canvas.width
   const H = canvas.height
 
-  const sw = cutSource.width
-  const sh = cutSource.height
-  const k = Math.min(W / sw, H / sh)
-  const dw = Math.max(1, Math.round(sw * k))
-  const dh = Math.max(1, Math.round(sh * k))
+  const k = Math.min(W / skinMax.w, H / skinMax.h)
+  spriteCache.clear()
 
-  sprite = document.createElement('canvas')
-  sprite.width = dw
-  sprite.height = dh
-  const sctx = sprite.getContext('2d')
-  sctx.imageSmoothingQuality = 'high'
-  sctx.drawImage(cutSource, 0, 0, dw, dh)
+  for (const [clip, arr] of Object.entries(skinClips)) {
+    for (let i = 0; i < arr.length; i++) {
+      const src = arr[i]
+      const dw = Math.max(1, Math.round(src.width * k))
+      const dh = Math.max(1, Math.round(src.height * k))
+      const c = document.createElement('canvas')
+      c.width = dw
+      c.height = dh
+      const sctx = c.getContext('2d')
+      sctx.imageSmoothingQuality = 'high'
+      if (tintFilter) sctx.filter = tintFilter
+      sctx.drawImage(src, 0, 0, dw, dh)
+      sctx.filter = 'none'
+      spriteCache.set(clip + '#' + i, {
+        canvas: c, w: dw, h: dh,
+        ox: Math.round((W - dw) / 2),
+        oy: H - dh,
+        slack: Math.max(0, (W - dw) / 2)
+      })
+    }
+  }
+  useSprite(curClipName, clipFrame)
+}
 
-  spriteW = dw
-  spriteH = dh
-  spriteOX = Math.round((W - dw) / 2)
-  spriteOY = H - dh
-  slackX = Math.max(0, (W - dw) / 2)
+/** 把指针挪到某一帧；真的换了才返回 true，避免无意义重绘 */
+function useSprite(clip, idx) {
+  const hit = spriteCache.get(clip + '#' + idx) ||
+    spriteCache.get(clip + '#0') ||
+    spriteCache.get('stand#0')
+  if (!hit) return false
+  if (sprite === hit.canvas) return false
+  sprite = hit.canvas
+  spriteW = hit.w
+  spriteH = hit.h
+  spriteOX = hit.ox
+  spriteOY = hit.oy
+  slackX = hit.slack
+  return true
+}
+
+/** 切姿势：有对应帧组就用，没有（比如 stretch）回落 stand */
+function setClip(name) {
+  const next = skinClips[name] ? name : 'stand'
+  if (next === curClipName && skinClips[next]) return
+  curClipName = next
+  clipFrame = 0
+  clipT = 0
+  useSprite(curClipName, 0)
 }
 
 /** 按当前 bend（弯）/ breath（呼吸）把身体分段画出来 */
@@ -324,21 +391,91 @@ function renderBody(bendPx, breathPx) {
   }
 }
 
-let cutSource = null        // 抠好的图，缩放变化时要按新分辨率重做精灵
-
-const img = new Image()
-img.onload = () => {
-  try {
-    cutSource = cutoutWhiteBackground(img)
-  } catch (err) {
-    console.warn('抠图失败，改用原图：', err)
-    cutSource = img
-  }
-  buildSprite()
-  renderBody(0, 0)
+// ── 皮套加载 ────────────────────────────────────────────
+function loadImageEl(src) {
+  return new Promise((resolve) => {
+    const im = new Image()
+    im.onload = () => resolve(im)
+    im.onerror = () => resolve(null)
+    im.src = src
+  })
 }
-img.onerror = () => console.error('角色素材加载失败')
-img.src = '../assets/whale-full.png'
+
+/**
+ * 装一个皮套。
+ * 失败一律回落到 assets/whale-full.png —— 桌宠宁可穿旧衣服，也不能空白一片。
+ * 返回 true 表示换成功。
+ */
+async function applySkin(id) {
+  let pack = null
+  try { pack = await window.pet.skinLoad(id) } catch { pack = null }
+
+  if (!pack || !pack.meta || !pack.frames || !pack.frames.stand) {
+    return await loadFallbackSkin()
+  }
+
+  skinMeta = pack.meta
+  tintFilter = buildTintFilter(skinMeta.tint)
+
+  const decoded = {}
+  for (const [clip, urls] of Object.entries(pack.frames)) {
+    const arr = []
+    for (const url of urls) {
+      const im = await loadImageEl(url)
+      if (!im || !im.naturalWidth) continue
+      try {
+        arr.push(cutoutWhiteBackground(im, { crop: skinMeta.crop }))
+      } catch (err) {
+        console.warn('抠图失败，用原图：', err)
+        arr.push(im)
+      }
+    }
+    if (arr.length) decoded[clip] = arr
+  }
+
+  if (!decoded.stand || !decoded.stand.length) return await loadFallbackSkin()
+
+  skinClips = decoded
+  // 全皮套统一缩放比：取最大帧，保证切帧时大小不跳
+  let mw = 0, mh = 0
+  for (const arr of Object.values(decoded)) {
+    for (const c of arr) {
+      mw = Math.max(mw, c.width || c.naturalWidth || 0)
+      mh = Math.max(mh, c.height || c.naturalHeight || 0)
+    }
+  }
+  skinMax = { w: mw, h: mh }
+
+  curClipName = skinClips[curState] ? curState : (skinClips.stand ? 'stand' : curClipName)
+  clipFrame = 0
+  clipT = 0
+  buildSprites()
+  renderBody(BEND_V, BREATH_V)
+  reflectSkinUI()
+  return true
+}
+
+/** 兜底：用打包里的原图，装作一个单帧皮套 */
+async function loadFallbackSkin() {
+  const im = await loadImageEl('../assets/whale-full.png')
+  if (!im || !im.naturalWidth) {
+    console.error('角色素材加载失败')
+    return false
+  }
+  let cut = im
+  try { cut = cutoutWhiteBackground(im, { crop: true }) } catch { /* 用原图 */ }
+  tintFilter = ''
+  skinClips = { stand: [cut], prone: [cut], supine: [cut], sleep: [cut], crawl: [cut], lift: [cut] }
+  skinMax = { w: cut.width || im.naturalWidth, h: cut.height || im.naturalHeight }
+  skinMeta = { id: 'fallback', name: '原版', fps: 8, crop: true, builtin: true }
+  curClipName = 'stand'
+  clipFrame = 0
+  clipT = 0
+  buildSprites()
+  renderBody(0, 0)
+  reflectSkinUI()
+  return true
+}
 
 
 // ── 缩放 / 窗口自适配 ───────────────────────────────────
@@ -351,7 +488,7 @@ function applyScale(k) {
   const changed = Math.abs(next - curScale) > 0.001
   curScale = next
   stage.style.transform = next === 1 ? '' : 'scale(' + next + ')'
-  if (changed && cutSource) { buildSprite(); renderBody(BEND_V, BREATH_V) }
+  if (changed && skinMax.w) { buildSprites(); renderBody(BEND_V, BREATH_V) }
   syncSizeUI()
 }
 
@@ -564,7 +701,7 @@ function scheduleNext() {
   const [lo, hi] = b.dwell
   stateTimer = setTimeout(() => {
     // 面板开着、或者刚被摸过，就先安分待着，别在你看数据的时候满地爬
-    if (bubbleOpen || Date.now() - lastInteractAt < 6000) { scheduleNext(); return }
+    if (bubbleOpen || Date.now() - lastInteractAt < 2500) { scheduleNext(); return }
     let next = weightedNext(b.next)
     // 余额见底的时候没什么精神：少爬少伸懒腰，多趴多睡
     const low = lastSnapshot && typeof lastSnapshot.balance === 'number' &&
@@ -594,7 +731,9 @@ function enterState(name, withLine) {
   if (name === 'crawl') {
     const dir = Math.random() < 0.5 ? -1 : 1
     crawlDir = dir
-    if (cfg.roam !== false && !bubbleOpen) window.pet.walk(dir, 2400 + Math.random() * 2600)
+    // 走动时长要盖住整个 crawl 停留期（5~9 秒），否则走两秒就停下「站着爬」，
+    // 看起来像卡住了 —— 这也是之前「没看到它爬」的一半原因。
+    if (cfg.roam !== false && !bubbleOpen) window.pet.walk(dir, 5200 + Math.random() * 2200)
     sound.crawl()
   } else if (from === 'crawl') {
     window.pet.walkStop()
@@ -622,6 +761,8 @@ function setPose(name) {
   T.sqY = p.sqY
   T.bend = p.bend
   T.shiftX = p.shiftX
+  // 姿势同时决定用哪一组帧（stretch 这类没有独立帧的，setClip 会回落 stand）
+  setClip(name)
   whaleSlide.classList.toggle('crawl', name === 'crawl')
   shadow.className = name === 'stand' ? '' : name
   whaleWrap.classList.toggle('asleep', name === 'sleep')
@@ -838,6 +979,28 @@ function tick(now) {
   shadow.style.transform =
     'translateX(' + (s.shiftX * 0.5).toFixed(1) + 'px)' +
     ' scale(' + (spread * (1 - air * 0.32)).toFixed(3) + ',' + (1 - air * 0.25).toFixed(3) + ')'
+
+  // ⑤' 序列帧推进：多帧皮套按 fps 切帧，切完立刻重画（不等下一次降频重绘）
+  //     单帧皮套在这里什么都不做，形状完全交给下面的分段变形。
+  {
+    const frames = skinClips[curClipName]
+    if (frames && frames.length > 1) {
+      clipT += dt
+      const step = 1 / (skinMeta && skinMeta.fps ? skinMeta.fps : 8)
+      if (clipT >= step) {
+        clipT = clipT % step
+        clipFrame = (clipFrame + 1) % frames.length
+        if (useSprite(curClipName, clipFrame)) {
+          BEND_V = s.bend * 2.2
+          BREATH_V = breathe * (curScale * (window.devicePixelRatio || 1)) * (asleep ? 1.0 : 1.4)
+          renderBody(BEND_V, BREATH_V)
+        }
+      }
+    }
+    // 被拎起来时，皮套要是有专门的提起帧就换过去
+    if (lifting) setClip('lift')
+    else if (curClipName === 'lift') setClip(curState)
+  }
 
   // ⑥ 画布形变（降频）
   drawAcc += dt * 1000
@@ -1660,8 +1823,12 @@ bubble.addEventListener('mousedown', (e) => e.stopPropagation())
 detail.addEventListener('mousedown', (e) => e.stopPropagation())
 
 // ── 待机小动作：隔一会儿自己动一下 ──────────────────────
+// 注意这里故意不监听 mousemove：
+// 以前把「鼠标动一下」也算交互，结果你只要把鼠标挪向它，
+// 静默计时就一次次被刷新，它永远不敢换姿势 —— 越盯着看越不动。
+// 真正的交互只有按下、滚轮、触摸。
 let lastInteractAt = Date.now()
-;['mousedown', 'mousemove', 'wheel'].forEach((ev) => {
+;['mousedown', 'wheel', 'touchstart'].forEach((ev) => {
   window.addEventListener(ev, () => { lastInteractAt = Date.now() }, { passive: true })
 })
 
@@ -1700,10 +1867,147 @@ window.pet.onWalkEnd((info) => {
   }
 })
 
+// ── 皮套 UI ─────────────────────────────────────────────
+const btnSkin = document.getElementById('btnSkin')
+const elSkinName = document.getElementById('skinName')
+const skinPicker = document.getElementById('skinPicker')
+const skinListEl = document.getElementById('skinList')
+const btnSkinImport = document.getElementById('btnSkinImport')
+const btnSkinFolder = document.getElementById('btnSkinFolder')
+
+let skinPickerOpen = false
+
+/** 把当前皮套名同步到按钮上 */
+function reflectSkinUI() {
+  if (!elSkinName) return
+  elSkinName.textContent = (skinMeta && skinMeta.name) || '默认'
+}
+
+async function openSkinPicker() {
+  if (!skinPicker) return
+  skinPickerOpen = true
+  skinPicker.classList.remove('hidden')
+  if (btnSkin) btnSkin.classList.add('open')
+  await renderSkinList()
+  relayout()
+}
+
+function closeSkinPicker() {
+  if (!skinPicker) return
+  skinPickerOpen = false
+  skinPicker.classList.add('hidden')
+  if (btnSkin) btnSkin.classList.remove('open')
+  relayout()
+}
+
+async function renderSkinList() {
+  if (!skinListEl) return
+  let list = []
+  try { list = await window.pet.skinList() } catch { list = [] }
+  skinListEl.innerHTML = ''
+  if (!Array.isArray(list) || !list.length) {
+    const d = document.createElement('div')
+    d.className = 'skin-thumb empty'
+    d.style.gridColumn = '1 / -1'
+    d.style.height = '36px'
+    d.textContent = '没找到皮套'
+    skinListEl.appendChild(d)
+    return
+  }
+  const curId = (skinMeta && skinMeta.id) || ''
+  for (const s of list) {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'skin-item' + (s.id === curId ? ' on' : '')
+    b.title = [s.desc, s.author].filter(Boolean).join(' · ') || s.name
+
+    if (s.thumb) {
+      const im = document.createElement('img')
+      im.className = 'skin-thumb'
+      im.src = s.thumb
+      im.alt = s.name
+      // 缩略图是主进程缩的，没有皮套配色；用同样的 CSS filter 让它和实体一致，
+      // 否则会出现「预览是蓝的、点下去变青的」这种错位。
+      const f = buildTintFilter(s.tint)
+      if (f) im.style.filter = f
+      b.appendChild(im)
+    } else {
+      const d = document.createElement('div')
+      d.className = 'skin-thumb empty'
+      d.textContent = '无图'
+      b.appendChild(d)
+    }
+
+    const n = document.createElement('span')
+    n.className = 'skin-item-name'
+    n.textContent = s.name || s.id
+    b.appendChild(n)
+
+    if (s.multi) {
+      const t = document.createElement('span')
+      t.className = 'skin-item-tag'
+      t.textContent = '多帧'
+      b.appendChild(t)
+    }
+
+    b.addEventListener('click', (e) => {
+      e.stopPropagation()
+      pickSkin(s.id)
+    })
+    skinListEl.appendChild(b)
+  }
+}
+
+async function pickSkin(id) {
+  if (!id || (skinMeta && skinMeta.id === id)) return
+  const r = await window.pet.skinSet(id)
+  if (!r || !r.ok) { showSpeech('这个皮套打不开…'); return }
+  const ok = await applySkin(id)
+  if (ok) {
+    sound.happy()
+    playAccent('joy')
+    showSpeech('换好', 'love')
+  } else {
+    showSpeech('这皮套的图读不出来…')
+  }
+  await renderSkinList()
+}
+
+if (btnSkin) {
+  btnSkin.addEventListener('click', (e) => {
+    e.stopPropagation()
+    if (skinPickerOpen) closeSkinPicker()
+    else openSkinPicker()
+  })
+}
+
+if (btnSkinImport) {
+  btnSkinImport.addEventListener('click', async (e) => {
+    e.stopPropagation()
+    const r = await window.pet.skinImport()
+    if (!r || r.canceled) return
+    if (!r.ok) {
+      showSpeech('导入失败：' + (r.error || '未知原因'))
+      return
+    }
+    const ok = await applySkin(r.id)
+    if (ok) { sound.happy(); playAccent('joy'); showSpeech('换上新的了') }
+    await renderSkinList()
+  })
+}
+
+if (btnSkinFolder) {
+  btnSkinFolder.addEventListener('click', (e) => {
+    e.stopPropagation()
+    window.pet.skinOpenFolder()
+  })
+}
+
 // ── 启动 ────────────────────────────────────────────────
 async function boot() {
   cfg = await window.pet.getConfig()
   applyScale(cfg.scale)
+  await applySkin(cfg.skin || 'whale-maid')     // 先装皮套，后面 enterState 才有帧可切
   dsh = await window.pet.getDshSettings()
   syncAgentUI()
   syncDshUI()
@@ -1764,6 +2068,29 @@ window.__petSound = () => {
 window.__petBubbles = (n) => { spawnBubbles(n || 5); return bubbles.children.length }
 window.__petUnit = () => (lastSnapshot && lastSnapshot.unit) || 'cny'
 window.__petDragState = () => ({ pressing: pressing, dragging: dragging })
+// 皮套相关：自检要确认「换皮是真的换了图」，不是只改了个名字
+window.__petSkin = () => ({
+  id: skinMeta && skinMeta.id,
+  name: skinMeta && skinMeta.name,
+  clips: Object.keys(skinClips),
+  frames: Object.fromEntries(Object.entries(skinClips).map(([k, v]) => [k, v.length])),
+  tint: tintFilter,
+  clip: curClipName,
+  frame: clipFrame,
+  max: { w: skinMax.w, h: skinMax.h },
+  sprite: sprite ? { w: spriteW, h: spriteH } : null
+})
+window.__petApplySkin = (id) => applySkin(id)
+window.__petSkinList = () => window.pet.skinList()
+/** 采样画布上不透明像素，确认角色真的画出来了（-1 = 读不了） */
+window.__petInk = () => {
+  try {
+    const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data
+    let n = 0
+    for (let i = 3; i < d.length; i += 4 * 41) if (d[i] > 12) n++
+    return n
+  } catch { return -1 }
+}
 window.__petSoundAll = () => {
   try {
     ;['click', 'open', 'close', 'happy', 'plop', 'wake', 'crawl', 'roll'].forEach((k) => sound[k]())
@@ -1772,9 +2099,11 @@ window.__petSoundAll = () => {
 }
 
 window.pet.onConfig((next) => {
+  const skinChanged = !!next.skin && next.skin !== (cfg.skin || '')
   cfg = next
   applyScale(next.scale)
   relayout()
+  if (skinChanged) applySkin(next.skin)      // 别处（托盘/另一处 UI）改了皮套也要跟上
 })
 
 // 右键菜单里点「看余额明细」

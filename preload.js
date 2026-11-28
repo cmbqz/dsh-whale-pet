@@ -33,6 +33,13 @@ contextBridge.exposeInMainWorld('pet', {
   walkStop: () => ipcRenderer.send('pet:walk-stop'),
   onWalkEnd: (cb) => ipcRenderer.on('pet:walk-end', (_e, info) => cb(info)),
 
+  // 皮套：列表 / 加载帧图 / 切换 / 打开目录 / 导入一张图
+  skinList: () => ipcRenderer.invoke('skin:list'),
+  skinLoad: (id) => ipcRenderer.invoke('skin:load', id),
+  skinSet: (id) => ipcRenderer.invoke('skin:set', id),
+  skinOpenFolder: () => ipcRenderer.send('skin:open-folder'),
+  skinImport: () => ipcRenderer.invoke('skin:import'),
+
   // 唤起 Agent（target: 'dsh' | 'wb'）
   openAgent: (target) => ipcRenderer.send('agent:open', target),
 

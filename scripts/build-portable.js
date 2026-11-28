@@ -26,7 +26,8 @@ const EXE_NAME = 'DSH鲸鱼桌宠.exe'
 const KEEP_LOCALES = new Set(['zh-CN.pak', 'en-US.pak', 'zh-TW.pak'])
 
 // 要打进 resources/app 的项目文件（源码），node_modules 一律不要
-const APP_FILES = ['main.js', 'preload.js', 'package.json', 'renderer', 'assets']
+// skins 必须带上：皮套目录是功能的一部分，漏了打包版就只剩兜底那一张图
+const APP_FILES = ['main.js', 'preload.js', 'package.json', 'renderer', 'assets', 'skins']
 
 function rmrf(p) {
   if (!fs.existsSync(p)) return

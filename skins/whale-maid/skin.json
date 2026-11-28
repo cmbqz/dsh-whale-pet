@@ -1,0 +1,22 @@
+{
+  "id": "whale-maid",
+  "name": "鲸鱼女仆",
+  "author": "DSH",
+  "version": "1.0.0",
+  "desc": "原版：蓝发白裙的鲸鱼女仆",
+  "fps": 8,
+  "crop": true,
+  "tint": null,
+  "touch": {
+    "head": [0.28, 0.0, 0.44, 0.26],
+    "body": [0.26, 0.28, 0.48, 0.42]
+  },
+  "clips": {
+    "stand": ["stand.png"],
+    "prone": ["stand.png"],
+    "supine": ["stand.png"],
+    "sleep": ["stand.png"],
+    "crawl": ["stand.png"],
+    "lift": ["stand.png"]
+  }
+}

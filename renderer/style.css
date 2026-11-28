@@ -628,6 +628,111 @@ html, body {
 
 .hint.show { color: var(--indigo); }
 
+/* ── 皮套选择 ───────────────────────────────────────── */
+.skin-trigger {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  font-family: inherit;
+  font-weight: 600;
+  color: var(--ink);
+  background: rgba(74, 95, 193, 0.06);
+  border: 1.5px solid rgba(74, 95, 193, 0.22);
+  border-radius: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.skin-trigger:hover { background: rgba(74, 95, 193, 0.13); }
+.skin-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skin-caret { font-style: normal; font-size: 9px; color: var(--ink-soft); transition: transform 0.15s ease; }
+.skin-trigger.open .skin-caret { transform: rotate(180deg); }
+
+.skin-picker {
+  margin: 2px 0 4px 36px;
+  padding: 7px;
+  background: rgba(74, 95, 193, 0.04);
+  border: 1px solid rgba(74, 95, 193, 0.16);
+  border-radius: 10px;
+}
+
+.skin-list {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.skin-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 3px 4px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1.5px solid rgba(74, 95, 193, 0.16);
+  border-radius: 9px;
+  cursor: pointer;
+  transition: all 0.13s ease;
+  font-family: inherit;
+}
+
+.skin-item:hover { border-color: rgba(74, 95, 193, 0.45); transform: translateY(-1px); }
+.skin-item:active { transform: scale(0.97); }
+
+.skin-item.on {
+  border-color: var(--indigo);
+  background: rgba(74, 95, 193, 0.1);
+  box-shadow: 0 0 0 2px rgba(74, 95, 193, 0.14);
+}
+
+.skin-thumb {
+  width: 100%;
+  height: 46px;
+  object-fit: contain;
+  object-position: bottom center;
+  pointer-events: none;
+}
+
+.skin-thumb.empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  color: var(--ink-soft);
+}
+
+.skin-item-name {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--ink);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skin-item-tag {
+  font-size: 8px;
+  color: var(--indigo);
+  opacity: 0.8;
+}
+
+.skin-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.skin-actions .mini { flex: 1; text-align: center; }
+
+
 /* ── 主按钮 ─────────────────────────────────────────── */
 .actions {
   display: flex;

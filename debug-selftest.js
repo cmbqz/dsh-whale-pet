@@ -411,6 +411,47 @@ module.exports = async function runSelfTest(win, ctx) {
     push('改回原大小后窗口复原', near(bBack.width, expCollapsedW) && near(bBack.height, expCollapsedH),
       bBack.width + 'x' + bBack.height)
 
+    // ── 13b. 皮套：换皮要真的换图，不能只改个名字 ──────────
+    const skinList = await exec(`window.__petSkinList()`)
+    push('皮套列表能读到（至少两套）',
+      Array.isArray(skinList) && skinList.length >= 2,
+      (Array.isArray(skinList) ? skinList.map(s => s.id + (s.multi ? '(多帧)' : '')) : []).join(' / '))
+
+    const skinUI = await exec(`(() => {
+      const b = document.getElementById('btnSkin')
+      const p = document.getElementById('skinList')
+      const n = document.getElementById('skinName')
+      return { hasBtn: !!b, hasPicker: !!p, label: n ? n.textContent : null }
+    })()`)
+    push('面板里有换皮套的入口', skinUI.hasBtn && skinUI.hasPicker, '按钮显示「' + skinUI.label + '」')
+
+    const skinA = await exec(`window.__petSkin()`)
+    const inkA = await exec(`window.__petInk()`)
+    push('启动时装的是配置里指定的皮套',
+      !!skinA.id && Array.isArray(skinA.clips) && skinA.clips.length >= 5,
+      skinA.id + ' · 姿势 ' + (skinA.clips || []).join(','))
+    push('角色真的画在画布上（不是空画布）', inkA > 0, '不透明采样点 ' + inkA)
+
+    const skinOther = (Array.isArray(skinList) ? skinList : []).find(s => s.id !== skinA.id)
+    if (skinOther) {
+      const sw = await exec(`window.pet.skinSet(${JSON.stringify(skinOther.id)})`)
+      await wait(900)
+      const skinB = await exec(`window.__petSkin()`)
+      const inkB = await exec(`window.__petInk()`)
+      push('换皮套后渲染层真的换了图',
+        !!(sw && sw.ok) && skinB.id === skinOther.id,
+        skinA.id + ' → ' + skinB.id)
+      push('换皮后角色仍然可见（没画成空白）', inkB > 0,
+        '不透明采样点 ' + inkA + ' → ' + inkB)
+
+      await exec(`window.pet.skinSet(${JSON.stringify(skinA.id)})`)
+      await wait(900)
+      const skinBack = await exec(`window.__petSkin()`)
+      push('能换回原来的皮套', skinBack.id === skinA.id, '回到 ' + skinBack.id)
+    } else {
+      push('有第二套皮套可以换', false, '只有一套，换皮没法验证')
+    }
+
     // ── 14. 透明区域鼠标穿透 ───────────────────────────
     const ignore = await exec(`(() => {
       const r = document.getElementById('whaleWrap').getBoundingClientRect()

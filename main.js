@@ -65,7 +65,8 @@ const DEFAULT_CONFIG = {
   roam: true,              // 允许它自己在桌面底部走动（是真的在移动窗口，不是原地抖动）
   wbCredits: null,         // WorkBuddy 积分：官方没有开放余额接口，读不到时由用户手填
   wbCreditsAt: 0,          // 手填时间
-  petName: '小鲸鱼'
+  petName: '小鲸鱼',
+  skin: 'whale-maid'       // 当前皮套 id（见 skins/<id>/skin.json）
 }
 
 let config = { ...DEFAULT_CONFIG }
@@ -92,6 +93,12 @@ function loadConfig() {
     }
     delete config.x
     delete config.y
+    // 旧版本「屏幕滑动没实现」那阵子写进磁盘的 roam:false 是残留，不是用户选的。
+    // 只有用户真的自己关过（roamSet=true）才保留 false，否则一律放开走动。
+    if (config.roam === false && !raw.roamSet) {
+      config.roam = true
+      migrated = true
+    }
   } catch {
     config = { ...DEFAULT_CONFIG }
   }
@@ -116,6 +123,207 @@ function updateConfig(patch) {
     applyBounds(expanded)      // 改了大小立刻按新尺寸重排，不用等下次切换
   }
 }
+
+// ── 皮套（skin pack）────────────────────────────────────────
+/**
+ * 一个皮套 = 一个目录 + 一份 skin.json + 若干姿势帧图。
+ * 目录放两处：
+ *   - 程序自带的 skins/（随包分发，只读）
+ *   - 用户目录 ~/.dsh-whale-pet/skins/（用户自己丢进来就能用，优先级更高）
+ *
+ * skin.json 的 clips 是「姿势名 → 帧文件数组」：
+ *   只给一张帧 = 单图皮套，动作靠渲染层的分段变形做（兼容旧素材）；
+ *   给多张     = 序列帧皮套，按 fps 循环播放，这才是真姿势。
+ *
+ * 图不直接用 file:// 交给页面：用户皮套在 %APPDATA% 下，跟页面不同目录，
+ * 会被 CSP 挡掉。所以主进程读成 data URL 再传过去。
+ */
+const SKIN_BUILTIN_DIR = path.join(__dirname, 'skins')
+const SKIN_USER_DIR = path.join(HOME, '.dsh-whale-pet', 'skins')
+const SKIN_FILE_MAX = 12 * 1024 * 1024     // 单张图上限，避免有人丢个百兆图进来卡死
+
+function skinRoots() {
+  return [
+    { dir: SKIN_BUILTIN_DIR, builtin: true },
+    { dir: SKIN_USER_DIR, builtin: false }
+  ]
+}
+
+function readSkinAt(dir) {
+  const f = path.join(dir, 'skin.json')
+  try {
+    if (!fs.existsSync(f)) return null
+    const m = JSON.parse(fs.readFileSync(f, 'utf8'))
+    if (!m || typeof m !== 'object') return null
+    if (!m.clips || typeof m.clips !== 'object' || !m.clips.stand) return null
+    return {
+      id: String(m.id || path.basename(dir)),
+      name: String(m.name || m.id || path.basename(dir)),
+      author: String(m.author || ''),
+      desc: String(m.desc || ''),
+      fps: Number(m.fps) > 0 ? Math.min(30, Number(m.fps)) : 8,
+      crop: m.crop !== false,
+      tint: m.tint && typeof m.tint === 'object' ? m.tint : null,
+      touch: m.touch && typeof m.touch === 'object' ? m.touch : null,
+      clips: m.clips,
+      dir,
+      builtin: false
+    }
+  } catch { return null }
+}
+
+/** 扫两个目录。用户目录的同 id 皮套覆盖内置的，方便本地改一版先试 */
+function listSkins() {
+  const seen = new Map()
+  for (const root of skinRoots()) {
+    let entries = []
+    try {
+      entries = fs.readdirSync(root.dir, { withFileTypes: true })
+    } catch { continue }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue
+      const m = readSkinAt(path.join(root.dir, e.name))
+      if (!m) continue
+      m.builtin = root.builtin
+      if (!seen.has(m.id) || !root.builtin) seen.set(m.id, m)
+    }
+  }
+  return [...seen.values()]
+}
+
+function findSkin(id) {
+  const all = listSkins()
+  return all.find(s => s.id === id) || all.find(s => s.builtin) || all[0] || null
+}
+
+/** 帧列表兼容三种写法：[...]、{frames:[...]}、'a.png' */
+function clipFrames(clip) {
+  if (Array.isArray(clip)) return clip
+  if (clip && Array.isArray(clip.frames)) return clip.frames
+  if (typeof clip === 'string') return [clip]
+  return []
+}
+
+function toDataUrl(file) {
+  try {
+    const st = fs.statSync(file)
+    if (!st.isFile() || st.size > SKIN_FILE_MAX || st.size === 0) return null
+    const ext = path.extname(file).toLowerCase()
+    const mime = (ext === '.jpg' || ext === '.jpeg') ? 'image/jpeg'
+      : ext === '.webp' ? 'image/webp'
+        : ext === '.gif' ? 'image/gif'
+          : 'image/png'
+    return 'data:' + mime + ';base64,' + fs.readFileSync(file).toString('base64')
+  } catch { return null }
+}
+
+/** 列表用的缩略图：先缩到 96px 再转，别把整张大图搬进面板 */
+function skinThumb(meta) {
+  try {
+    const first = clipFrames(meta.clips.stand)[0]
+    if (!first) return null
+    const p = path.join(meta.dir, first)
+    if (!fs.existsSync(p)) return null
+    const img = nativeImage.createFromPath(p)
+    if (img.isEmpty()) return null
+    return img.resize({ width: 96, quality: 'good' }).toDataURL()
+  } catch { return null }
+}
+
+/** 读一整个皮套：元数据 + 每个姿势的帧图。缺的姿势回落 stand */
+function loadSkinPack(id) {
+  const meta = findSkin(id)
+  if (!meta) return null
+  const frames = {}
+  const missing = []
+  for (const [clip, raw] of Object.entries(meta.clips)) {
+    const urls = clipFrames(raw)
+      .map(f => toDataUrl(path.resolve(meta.dir, f)))
+      .filter(Boolean)
+    if (urls.length) frames[clip] = urls
+    else missing.push(clip)
+  }
+  if (!frames.stand) return null
+  for (const clip of Object.keys(meta.clips)) {
+    if (!frames[clip]) frames[clip] = frames.stand
+  }
+  const { clips, dir, ...clean } = meta
+  return { meta: clean, frames, missing }
+}
+
+ipcMain.handle('skin:list', () => listSkins().map(s => {
+  // 「多帧」= 任意一个姿势真的给了多张图，才是序列帧皮套
+  let maxFrames = 0
+  for (const c of Object.values(s.clips)) maxFrames = Math.max(maxFrames, clipFrames(c).length)
+  return {
+    id: s.id, name: s.name, author: s.author, desc: s.desc,
+    builtin: s.builtin, multi: maxFrames > 1, frames: maxFrames,
+    tint: s.tint, thumb: skinThumb(s)
+  }
+}))
+
+ipcMain.handle('skin:load', (_e, id) => {
+  try { return loadSkinPack(typeof id === 'string' && id ? id : config.skin) }
+  catch (err) { console.error('皮套加载失败', err); return null }
+})
+
+ipcMain.handle('skin:set', (_e, id) => {
+  const meta = findSkin(String(id || ''))
+  if (!meta) return { ok: false, error: '找不到这个皮套' }
+  updateConfig({ skin: meta.id })
+  return { ok: true, id: meta.id, name: meta.name }
+})
+
+ipcMain.on('skin:open-folder', () => {
+  try {
+    fs.mkdirSync(SKIN_USER_DIR, { recursive: true })
+    shell.openPath(SKIN_USER_DIR)
+  } catch { /* 打不开就算了，不影响主流程 */ }
+})
+
+/** 导入一张图当快速皮套：建目录、存图、写一份单帧 skin.json */
+ipcMain.handle('skin:import', async () => {
+  let picked = null
+  try {
+    const r = await dialog.showOpenDialog({
+      title: '选一张角色图（背景透明或纯白都行）',
+      properties: ['openFile'],
+      filters: [{ name: '图片', extensions: ['png', 'webp', 'jpg', 'jpeg'] }]
+    })
+    if (r.canceled || !r.filePaths.length) return { ok: false, canceled: true }
+    picked = r.filePaths[0]
+  } catch { return { ok: false, error: '打不开文件选择框' } }
+
+  try {
+    const st = fs.statSync(picked)
+    if (st.size > SKIN_FILE_MAX) return { ok: false, error: '图太大了（超过 12MB）' }
+    const base = path.basename(picked, path.extname(picked)).replace(/[\\/:*?"<>|]/g, '_').slice(0, 24) || '自选'
+    const id = 'user-' + Date.now().toString(36)
+    const dir = path.join(SKIN_USER_DIR, id)
+    fs.mkdirSync(dir, { recursive: true })
+    const ext = path.extname(picked).toLowerCase() || '.png'
+    fs.copyFileSync(picked, path.join(dir, 'stand' + ext))
+    const clip = ['stand' + ext]
+    const manifest = {
+      id,
+      name: base,
+      author: '我',
+      version: '1.0.0',
+      desc: '导入的图片',
+      fps: 8,
+      crop: true,
+      touch: { head: [0.28, 0.0, 0.44, 0.26], body: [0.26, 0.28, 0.48, 0.42] },
+      clips: {
+        stand: clip, prone: clip, supine: clip, sleep: clip, crawl: clip, lift: clip
+      }
+    }
+    fs.writeFileSync(path.join(dir, 'skin.json'), JSON.stringify(manifest, null, 2), 'utf8')
+    updateConfig({ skin: id })
+    return { ok: true, id, name: base }
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) }
+  }
+})
 
 // ── 北京时间与峰谷价 ────────────────────────────────────────
 // 高峰：北京时间周一至周五 9:00-12:00、14:00-18:00，其余（含周末）为空闲价
@@ -656,13 +864,19 @@ function createWindow() {
 
   if (process.env.PET_SHOT) {
     win.webContents.once('did-finish-load', () => {
-      const wantOpen = process.env.PET_SHOT === 'open' || process.env.PET_SHOT === 'detail'
+      const mode = process.env.PET_SHOT
+      const wantOpen = mode === 'open' || mode === 'detail' || mode === 'skins'
       setTimeout(async () => {
         try {
           if (wantOpen) {
-            const fn = process.env.PET_SHOT === 'detail' ? '__petOpenDetail' : '__petOpen'
+            const fn = mode === 'detail' ? '__petOpenDetail' : '__petOpen'
             await win.webContents.executeJavaScript(`window.${fn} && window.${fn}()`)
             await new Promise((r) => setTimeout(r, 1100))
+            // 皮套截图：面板打开后还要再点开皮套选择器
+            if (mode === 'skins') {
+              await win.webContents.executeJavaScript(`(() => { const b = document.getElementById('btnSkin'); if (b) b.click(); return !!b })()`)
+              await new Promise((r) => setTimeout(r, 800))
+            }
           }
           const alpha = await win.webContents.executeJavaScript(`(() => {
             const c = document.getElementById('whale')
@@ -672,9 +886,11 @@ function createWindow() {
           })()`)
           console.log('画布像素 RGBA:', JSON.stringify(alpha))
           const image = await win.webContents.capturePage()
-          const shotName = process.env.PET_SHOT === 'detail' ? 'shot-detail.png' : wantOpen ? 'shot-open.png' : 'shot.png'
+          const shotName = mode === 'detail' ? 'shot-detail.png'
+            : mode === 'skins' ? 'shot-skins.png'
+              : wantOpen ? 'shot-open.png' : 'shot.png'
           fs.writeFileSync(path.join(__dirname, shotName), image.toPNG())
-          console.log('截图已保存')
+          console.log('截图已保存:', shotName)
         } catch (e) {
           console.error('截图失败:', e)
         }
@@ -1037,7 +1253,7 @@ function buildQuickMenu() {
     { label: '打开 WorkBuddy', click: () => launch(WORKBUDDY_EXE, 'WorkBuddy') },
     { type: 'separator' },
     { label: '角色大小（当前 ' + Math.round(scaleFactor() * 100) + '%）', submenu: sizeSubmenu() },
-    { label: '让它在屏幕上走动', type: 'checkbox', checked: config.roam !== false, click: (i) => updateConfig({ roam: i.checked }) },
+    { label: '让它在屏幕上走动', type: 'checkbox', checked: config.roam !== false, click: (i) => updateConfig({ roam: i.checked, roamSet: true }) },
     { label: '立即刷新', click: async () => {
       if (!win || win.isDestroyed()) return
       const snap = await getSnapshot()
@@ -1114,7 +1330,7 @@ function buildTrayMenu() {
       label: '让它自己在屏幕上走动',
       type: 'checkbox',
       checked: config.roam !== false,
-      click: (item) => updateConfig({ roam: item.checked })
+      click: (item) => updateConfig({ roam: item.checked, roamSet: true })
     },
     {
       label: '提醒设置',
