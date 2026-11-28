@@ -49,6 +49,59 @@ const PANEL_W = 344          // 展开态基准宽
 const PANEL_BASE_H = 288     // 展开态 = 气泡底边距(272) + 顶部留白(16) + 气泡实测高度
 const REFRESH_MS = 25 * 1000
 
+// ── 连接目标（Agent）────────────────────────────────────────
+/**
+ * 以前这里是写死的 target: 'dsh' | 'wb'，只能二选一。
+ * 现在是一张列表：想连几个就几个，每个有自己的名字和 exe。
+ *
+ * kind 决定「余额怎么读」：
+ *   dsh    → 读 DeepSeek 账本 / 账号直连 / API Key
+ *   wb     → 读 WorkBuddy 积分（官方没开放接口，读不到就手填）
+ *   custom → 没有可读来源，只用你手填的那个数
+ */
+const KINDS = ['dsh', 'wb', 'custom']
+const MAX_PROFILES = 8
+
+const BUILTIN_PROFILES = [
+  { id: 'dsh', name: 'DSH', kind: 'dsh', exe: DSH_EXE },
+  { id: 'wb', name: 'WorkBuddy', kind: 'wb', exe: WORKBUDDY_EXE }
+]
+
+/**
+ * 把外部来的 profile 列表收拾干净：补 id、去重、限制条数、字段类型收窄。
+ * 配置是用户能手改的，这里不能假设它一定规整。
+ */
+function normalizeProfiles(list) {
+  const out = []
+  if (Array.isArray(list)) {
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue
+      const kind = KINDS.includes(raw.kind) ? raw.kind : 'custom'
+      let id = typeof raw.id === 'string' ? raw.id.trim() : ''
+      if (!id) id = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+      if (out.some((p) => p.id === id)) continue          // id 撞了就直接丢，别产生两个同 id
+      let exe = typeof raw.exe === 'string' ? raw.exe.trim() : ''
+      if (!exe && kind === 'dsh') exe = DSH_EXE
+      if (!exe && kind === 'wb') exe = WORKBUDDY_EXE
+      const fallbackName = kind === 'dsh' ? 'DSH' : kind === 'wb' ? 'WorkBuddy' : 'Agent'
+      const manual = raw.manual && typeof raw.manual === 'object'
+        ? { v: Number(raw.manual.v), at: Number(raw.manual.at) || 0 }
+        : null
+      out.push({
+        id,
+        name: (typeof raw.name === 'string' && raw.name.trim()) || fallbackName,
+        kind,
+        exe,
+        unit: raw.unit === 'credit' ? 'credit' : 'cny',
+        manual: manual && isFinite(manual.v) ? manual : null
+      })
+      if (out.length >= MAX_PROFILES) break
+    }
+  }
+  if (!out.length) return BUILTIN_PROFILES.map((p) => ({ ...p, unit: 'cny', manual: null }))
+  return out
+}
+
 // ── 配置 ────────────────────────────────────────────────────
 const DEFAULT_CONFIG = {
   ax: null,                // 窗口右下角锚点（null = 首次自动放右下角）
@@ -58,7 +111,8 @@ const DEFAULT_CONFIG = {
   dailyBudget: 5,          // 当日花费超过此值 → 变红提醒
   showBubble: true,
   alwaysOnTop: true,
-  target: 'dsh',           // 默认连哪个 Agent：dsh | wb
+  profiles: BUILTIN_PROFILES.map((p) => ({ ...p, unit: 'cny', manual: null })),
+  activeProfile: 'dsh',    // 当前连的是列表里的哪一个（id）
   sound: true,             // 点击/展开的音效（本地合成，不联网）
   say: true,               // 角色会不会冒出小台词
   scale: 1,                // 角色大小（0.55 ~ 2.0 连续可调，窗口按同一比例缩放）
@@ -93,6 +147,30 @@ function loadConfig() {
     }
     delete config.x
     delete config.y
+
+    // 旧版只有一个 target: 'dsh' | 'wb' —— 迁成列表，保留用户原来的选择
+    const hadTarget = 'target' in raw
+    if (!Array.isArray(raw.profiles) || !raw.profiles.length) {
+      config.profiles = BUILTIN_PROFILES.map((p) => ({
+        ...p,
+        unit: 'cny',
+        manual: null,
+        // 旧版手填的积分只有一个槽，迁到 WorkBuddy 那一档上
+        ...(p.kind === 'wb' && raw.wbCredits !== null && raw.wbCredits !== undefined && raw.wbCredits !== ''
+          ? { manual: { v: Number(raw.wbCredits), at: Number(raw.wbCreditsAt) || 0 } }
+          : {})
+      }))
+      config.activeProfile = raw.target === 'wb' ? 'wb' : 'dsh'
+      migrated = true
+    }
+    if (hadTarget) { delete config.target; migrated = true }
+
+    config.profiles = normalizeProfiles(config.profiles)
+    if (!config.profiles.some((p) => p.id === config.activeProfile)) {
+      config.activeProfile = config.profiles[0].id
+      migrated = true
+    }
+
     // 旧版本「屏幕滑动没实现」那阵子写进磁盘的 roam:false 是残留，不是用户选的。
     // 只有用户真的自己关过（roamSet=true）才保留 false，否则一律放开走动。
     if (config.roam === false && !raw.roamSet) {
@@ -625,13 +703,14 @@ async function fetchWorkBuddyCredits() {
   return { error: 'WorkBuddy 积分接口没对外开放（客户端内部网关要额外签名）' }
 }
 
-async function getWorkBuddySnapshot() {
+async function getWorkBuddySnapshot(profile) {
   const out = {
     target: 'wb',
     unit: 'credit',
     balance: null,
     todayUsage: null,
     source: 'none',
+    manualEditable: true,
     lowBalanceWarn: config.lowBalanceWarn,
     dailyBudget: config.dailyBudget,
     hasApiKey: false,
@@ -653,11 +732,15 @@ async function getWorkBuddySnapshot() {
     return out
   }
 
-  const manual = Number(config.wbCredits)
-  if (isFinite(manual) && config.wbCredits !== null && config.wbCredits !== '') {
-    out.balance = manual
+  // 手填的数挂在 profile 上，这样两个 WorkBuddy 档可以各填各的
+  const own = profile && profile.manual && isFinite(profile.manual.v) ? profile.manual : null
+  const legacy = Number(config.wbCredits)
+  const hasLegacy = config.wbCredits !== null && config.wbCredits !== '' && isFinite(legacy)
+  if (own || hasLegacy) {
+    out.balance = own ? Number(own.v) : legacy
     out.source = 'manual'
-    out.ageSec = config.wbCreditsAt ? Math.max(0, Math.floor((Date.now() - config.wbCreditsAt) / 1000)) : null
+    const at = own ? own.at : config.wbCreditsAt
+    out.ageSec = at ? Math.max(0, Math.floor((Date.now() - at) / 1000)) : null
     out.stale = false
     out.note = '手动填写的积分'
     return out
@@ -668,9 +751,68 @@ async function getWorkBuddySnapshot() {
   return out
 }
 
-async function getSnapshot() {
-  if (config.target === 'wb') return getWorkBuddySnapshot()
+/**
+ * 自定义 Agent：没有可读的余额来源，只能靠手填。
+ * 留着 unit 字段是为了让界面能按「积分」还是「金额」显示。
+ */
+function getCustomSnapshot(profile) {
+  const out = {
+    target: 'custom',
+    unit: profile.unit === 'credit' ? 'credit' : 'cny',
+    balance: null,
+    todayUsage: null,
+    source: 'none',
+    manualEditable: true,
+    lowBalanceWarn: config.lowBalanceWarn,
+    dailyBudget: config.dailyBudget,
+    hasApiKey: false,
+    peak: false,
+    updatedAt: new Date().toISOString(),
+    week: [],
+    todayByModel: [],
+    recentEvents: [],
+    turnCount: 0,
+    lastTurn: null
+  }
+  if (profile.manual && isFinite(profile.manual.v)) {
+    out.balance = Number(profile.manual.v)
+    out.source = 'manual'
+    out.ageSec = profile.manual.at ? Math.max(0, Math.floor((Date.now() - profile.manual.at) / 1000)) : null
+    out.stale = false
+    out.note = '手动填写的数'
+    return out
+  }
+  out.error = profile.name + ' 没有可读的余额接口，点「填」记一个当前数'
+  return out
+}
 
+/** 当前连的是哪个 profile（配置被手改坏也要能兜住） */
+function activeProfile() {
+  const list = Array.isArray(config.profiles) && config.profiles.length
+    ? config.profiles
+    : BUILTIN_PROFILES
+  return list.find((p) => p.id === config.activeProfile) || list[0]
+}
+
+/** 按 id 找 profile；传 'dsh'/'wb' 也能用（老代码和老自检还在这么调） */
+function resolveProfile(id) {
+  const list = Array.isArray(config.profiles) ? config.profiles : []
+  if (!id) return activeProfile()
+  return list.find((p) => p.id === id)
+    || list.find((p) => p.kind === id)
+    || (id === 'dsh' || id === 'wb' ? { id, name: id === 'dsh' ? 'DSH' : 'WorkBuddy', kind: id, exe: id === 'dsh' ? DSH_EXE : WORKBUDDY_EXE } : null)
+}
+
+async function getSnapshot() {
+  const p = activeProfile()
+  const stamp = { profile: p.id, profileName: p.name, profileKind: p.kind }
+
+  if (p.kind === 'wb') return { ...(await getWorkBuddySnapshot(p)), ...stamp }
+  if (p.kind === 'custom') return { ...getCustomSnapshot(p), ...stamp }
+  return { ...(await getDshSnapshot()), ...stamp }
+}
+
+async function getDshSnapshot() {
   const ledger = readLedger()
   const direct = await fetchBalanceByAccountToken()
 
@@ -680,6 +822,7 @@ async function getSnapshot() {
     target: 'dsh',
     unit: 'cny',
     hasApiKey: !!config.apiKey,
+    manualEditable: false,        // DSH 的余额是真读出来的，不需要手填那一行
     lowBalanceWarn: config.lowBalanceWarn,
     dailyBudget: config.dailyBudget,
     updatedAt: new Date().toISOString()
@@ -822,6 +965,21 @@ function createWindow() {
     })
   }
 
+  // 调试：PET_EVAL='<一段 js>' 加载完执行一次并打印结果（查界面状态比反复改自检快）
+  if (process.env.PET_EVAL) {
+    win.webContents.once('did-finish-load', () => {
+      setTimeout(async () => {
+        try {
+          const r = await win.webContents.executeJavaScript(process.env.PET_EVAL)
+          console.log('EVAL-OK ' + JSON.stringify(r))
+        } catch (err) {
+          console.log('EVAL-ERR ' + (err && err.message))
+        }
+        setTimeout(() => app.quit(), 400)
+      }, 2600)
+    })
+  }
+
   // 单个动作的姿态截图：用来确认「趴/躺/爬/滚」不会被窗口裁掉
   // 诊断：把窗口真实状态打到 stdout（PET_DIAG=1）。只在排查「看不见」时用。
   if (process.env.PET_DIAG) {
@@ -879,7 +1037,7 @@ function createWindow() {
   if (process.env.PET_SHOT) {
     win.webContents.once('did-finish-load', () => {
       const mode = process.env.PET_SHOT
-      const wantOpen = mode === 'open' || mode === 'detail' || mode === 'skins'
+      const wantOpen = mode === 'open' || mode === 'detail' || mode === 'skins' || mode === 'agent'
       // PET_SHOT=prone|crawl|sleep|supine 可以指定姿势截图，用来核对真帧效果
       const poseShot = ['stand', 'prone', 'crawl', 'sleep', 'supine', 'stretch'].includes(mode)
       setTimeout(async () => {
@@ -893,6 +1051,11 @@ function createWindow() {
             await win.webContents.executeJavaScript(`window.${fn} && window.${fn}()`)
             await new Promise((r) => setTimeout(r, 1100))
             // 皮套截图：面板打开后还要再点开皮套选择器
+            // Agent 编辑弹层截图：点第一行右边的「改」
+            if (mode === 'agent') {
+              await win.webContents.executeJavaScript(`(() => { const b = document.querySelector('.agent-item .agent-edit'); if (b) b.click(); return !!b })()`)
+              await new Promise((r) => setTimeout(r, 700))
+            }
             if (mode === 'skins') {
               await win.webContents.executeJavaScript(`(() => { const b = document.getElementById('btnSkin'); if (b) b.click(); return !!b })()`)
               await new Promise((r) => setTimeout(r, 800))
@@ -908,6 +1071,7 @@ function createWindow() {
           const image = await win.webContents.capturePage()
           const shotName = mode === 'detail' ? 'shot-detail.png'
             : mode === 'skins' ? 'shot-skins.png'
+              : mode === 'agent' ? 'shot-agent.png'
               : poseShot ? 'shot-' + mode + '.png'
                 : wantOpen ? 'shot-open.png' : 'shot.png'
           fs.writeFileSync(path.join(__dirname, shotName), image.toPNG())
@@ -1106,11 +1270,20 @@ ipcMain.on('pet:walk-stop', () => walkStop())
 ipcMain.handle('data:get', async () => getSnapshot())
 ipcMain.handle('config:get', () => ({ ...config }))
 ipcMain.handle('config:set', (_e, patch) => {
+  // profiles / activeProfile 也要过一遍收拾，别让人从界面传个半成品进来
+  if (patch && typeof patch === 'object') {
+    if (Array.isArray(patch.profiles)) {
+      patch = { ...patch, profiles: normalizeProfiles(patch.profiles) }
+      if (!patch.profiles.some((p) => p.id === (patch.activeProfile || config.activeProfile))) {
+        patch.activeProfile = patch.profiles[0].id
+      }
+    }
+  }
   // 走 updateConfig：存盘 + 刷新托盘 + 通知界面 + 按新尺寸重排窗口
   updateConfig(patch)
-  // 换连接目标 / 改手填积分 → 重新取一次数，别让面板挂着上一家的旧数字。
+  // 换连接目标 / 改手填数值 → 重新取一次数，别让面板挂着上一家的旧数字。
   // 注意：这里不能 await —— 取数要走网络，一旦等它，界面切档会卡住半秒以上。
-  if (patch && ('target' in patch || 'wbCredits' in patch || 'wbCreditsAt' in patch || 'apiKey' in patch)) {
+  if (patch && ('activeProfile' in patch || 'profiles' in patch || 'wbCredits' in patch || 'wbCreditsAt' in patch || 'apiKey' in patch)) {
     setTimeout(async () => {
       if (!win || win.isDestroyed()) return
       try { win.webContents.send('data:update', await getSnapshot()) } catch { /* 忽略 */ }
@@ -1136,12 +1309,121 @@ function launch(exe, label) {
   }
 }
 
-ipcMain.on('agent:open', (_e, target) => {
-  if (target === 'wb') launch(WORKBUDDY_EXE, 'WorkBuddy')
-  else launch(DSH_EXE, 'DeepSeek Harness')
+/** 取完数再推给界面。不 await，界面不能等网络 */
+function pushSnapshotLater() {
+  setTimeout(async () => {
+    if (!win || win.isDestroyed()) return
+    try { win.webContents.send('data:update', await getSnapshot()) } catch { /* 忽略 */ }
+  }, 0)
+}
+
+function newProfileId() {
+  let id
+  do {
+    id = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5)
+  } while (config.profiles.some((p) => p.id === id))
+  return id
+}
+
+function launchProfile(p) {
+  if (!p) return
+  const exe = p.exe || (p.kind === 'dsh' ? DSH_EXE : p.kind === 'wb' ? WORKBUDDY_EXE : '')
+  if (!exe) {
+    dialog.showMessageBox({
+      type: 'warning',
+      message: p.name + ' 还没设程序路径',
+      detail: '在面板里点它右边的「改」，把 exe 路径填上（或者点「选」直接挑文件）。'
+    })
+    return
+  }
+  launch(exe, p.name)
+}
+
+/** 菜单里的「打开 xxx」：跟着 Agent 列表走，加了新的自动出现 */
+function agentMenuItems() {
+  const list = Array.isArray(config.profiles) && config.profiles.length ? config.profiles : BUILTIN_PROFILES
+  return list.map((p) => ({
+    label: '打开 ' + p.name + (p.id === config.activeProfile ? '（当前）' : ''),
+    click: () => launchProfile(p)
+  }))
+}
+
+ipcMain.on('agent:open', (_e, id) => launchProfile(resolveProfile(id)))
+ipcMain.on('agent:open-dsh', () => launchProfile(resolveProfile('dsh')))
+ipcMain.on('agent:open-workbuddy', () => launchProfile(resolveProfile('wb')))
+
+// ── Agent 列表的增删改 ──────────────────────────────────────
+ipcMain.handle('profile:save', (_e, raw) => {
+  if (!raw || typeof raw !== 'object') return { ok: false, error: '参数不对' }
+  const list = [...config.profiles]
+  const id = (typeof raw.id === 'string' && raw.id.trim()) || newProfileId()
+  const idx = list.findIndex((p) => p.id === id)
+  const kind = KINDS.includes(raw.kind) ? raw.kind : 'custom'
+  const patch = {
+    name: typeof raw.name === 'string' ? raw.name.trim().slice(0, 24) : '',
+    kind,
+    exe: typeof raw.exe === 'string' ? raw.exe.trim() : '',
+    unit: raw.unit === 'credit' ? 'credit' : 'cny'
+  }
+  if (idx >= 0) {
+    list[idx] = { ...list[idx], ...patch }
+  } else {
+    if (list.length >= MAX_PROFILES) return { ok: false, error: '最多加 ' + MAX_PROFILES + ' 个' }
+    list.push({ id, ...patch, manual: null })
+  }
+  const profiles = normalizeProfiles(list)
+  // 新加的自动切过去，改现有的不动当前选择
+  const activeProfile = idx >= 0 ? config.activeProfile : id
+  updateConfig({ profiles, activeProfile })
+  pushSnapshotLater()
+  return { ok: true, profiles, activeProfile }
 })
-ipcMain.on('agent:open-dsh', () => launch(DSH_EXE, 'DeepSeek Harness'))
-ipcMain.on('agent:open-workbuddy', () => launch(WORKBUDDY_EXE, 'WorkBuddy'))
+
+ipcMain.handle('profile:remove', (_e, id) => {
+  const left = config.profiles.filter((p) => p.id !== id)
+  if (!left.length) return { ok: false, error: '至少要留一个' }
+  const profiles = normalizeProfiles(left)
+  const activeProfile = config.activeProfile === id ? profiles[0].id : config.activeProfile
+  updateConfig({ profiles, activeProfile })
+  pushSnapshotLater()
+  return { ok: true, profiles, activeProfile }
+})
+
+ipcMain.handle('profile:activate', (_e, id) => {
+  if (!config.profiles.some((p) => p.id === id)) return { ok: false, error: '列表里没有这个' }
+  updateConfig({ activeProfile: id })
+  pushSnapshotLater()
+  return { ok: true, activeProfile: id }
+})
+
+/** 手填数值：写到指定 profile 上（两个 WorkBuddy 档可以各填各的） */
+ipcMain.handle('profile:manual', (_e, id, value) => {
+  const idx = config.profiles.findIndex((p) => p.id === id)
+  if (idx < 0) return { ok: false, error: '列表里没有这个' }
+  const list = [...config.profiles]
+  const n = value === null || value === '' ? null : Number(value)
+  if (n !== null && (!isFinite(n) || n < 0)) return { ok: false, error: '要填个非负数字' }
+  list[idx] = { ...list[idx], manual: n === null ? null : { v: n, at: Date.now() } }
+  updateConfig({ profiles: list })
+  pushSnapshotLater()
+  return { ok: true, profiles: list }
+})
+
+ipcMain.handle('profile:pick-exe', async () => {
+  try {
+    const r = await dialog.showOpenDialog(win, {
+      title: '选这个 Agent 的可执行文件',
+      properties: ['openFile'],
+      filters: process.platform === 'win32'
+        ? [{ name: '程序', extensions: ['exe', 'bat', 'cmd', 'lnk'] }, { name: '全部', extensions: ['*'] }]
+        : [{ name: '全部', extensions: ['*'] }]
+    })
+    if (r.canceled || !r.filePaths.length) return { ok: false }
+    return { ok: true, path: r.filePaths[0] }
+  } catch (err) {
+    return { ok: false, error: String(err.message || err) }
+  }
+})
 
 // ── DSH 配置读写（模型 / 推理档位）───────────────────────────
 function readPatch() {
@@ -1270,8 +1552,7 @@ function buildQuickMenu() {
   return Menu.buildFromTemplate([
     { label: '看余额明细', click: () => send('ui:open-panel') },
     { type: 'separator' },
-    { label: '打开 DeepSeek Harness', click: () => launch(DSH_EXE, 'DeepSeek Harness') },
-    { label: '打开 WorkBuddy', click: () => launch(WORKBUDDY_EXE, 'WorkBuddy') },
+    ...agentMenuItems(),
     { type: 'separator' },
     { label: '角色大小（当前 ' + Math.round(scaleFactor() * 100) + '%）', submenu: sizeSubmenu() },
     { label: '让它在屏幕上走动', type: 'checkbox', checked: config.roam !== false, click: (i) => updateConfig({ roam: i.checked, roamSet: true }) },
@@ -1313,8 +1594,7 @@ function buildTrayMenu() {
   const s = readDshSettings()
   const effort = s.effort || '未知'
   return Menu.buildFromTemplate([
-    { label: '打开 DeepSeek Harness', click: () => launch(DSH_EXE, 'DeepSeek Harness') },
-    { label: '打开 WorkBuddy', click: () => launch(WORKBUDDY_EXE, 'WorkBuddy') },
+    ...agentMenuItems(),
     { type: 'separator' },
     {
       label: 'DSH 推理档位（当前 ' + effort + '）',

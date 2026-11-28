@@ -1,8 +1,8 @@
 {
   "name": "dsh-whale-pet",
   "productName": "DSH鲸鱼桌宠",
-  "version": "1.5.0",
-  "description": "DSH 鲸鱼桌宠：常驻桌面显示 DeepSeek 余额与今日用量，真姿势帧（趴/躺/睡/爬）+ 弹簧惯性，支持换皮套，零 token 消耗",
+  "version": "1.6.0",
+  "description": "DSH 鲸鱼桌宠：常驻桌面显示余额/积分，可连多个 Agent、真姿势帧（趴/躺/睡/爬）+ 弹簧惯性、支持换皮套，零 token 消耗",
   "main": "main.js",
   "scripts": {
     "start": "electron .",

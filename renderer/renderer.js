@@ -56,11 +56,18 @@ const sizeVal = document.getElementById('sizeVal')
 const zzz = document.getElementById('zzz')
 const wbRow = document.getElementById('wbRow')
 const wbCredits = document.getElementById('wbCredits')
+const manualLabel = document.getElementById('manualLabel')
 const keyRow = document.getElementById('keyRow')
 const apiKeyInput = document.getElementById('apiKeyInput')
 const lblBalance = document.getElementById('lblBalance')
 
-const segAgent = document.getElementById('segAgent')
+const agentList = document.getElementById('agentList')
+const btnAddAgent = document.getElementById('btnAddAgent')
+const agentEditor = document.getElementById('agentEditor')
+const agentName = document.getElementById('agentName')
+const agentExe = document.getElementById('agentExe')
+const segKind = document.getElementById('segKind')
+const agentDelete = document.getElementById('agentDelete')
 const segEffort = document.getElementById('segEffort')
 const selModel = document.getElementById('selModel')
 const btnModelEdit = document.getElementById('btnModelEdit')
@@ -1186,22 +1193,25 @@ function render(data) {
   }
   elCountdown.textContent = formatCountdown(data.minutesToSwitch)
 
-  // 积分读不到官方数时，露出「手填」这一行
-  const showWb = isCredit && data.source !== 'account'
-  wbRow.classList.toggle('hidden', !showWb)
-  if (showWb && document.activeElement !== wbCredits) {
-    wbCredits.value = typeof data.balance === 'number' ? String(Math.round(data.balance)) : ''
+  // 读不到官方数的那几档（WB 积分 / 自定义 Agent）露出「手填」这一行
+  const showManual = !!data.manualEditable && data.source !== 'account'
+  wbRow.classList.toggle('hidden', !showManual)
+  manualLabel.textContent = isCredit ? '积分' : '数值'
+  if (showManual && document.activeElement !== wbCredits) {
+    wbCredits.value = typeof data.balance === 'number'
+      ? (isCredit ? String(Math.round(data.balance)) : String(data.balance))
+      : ''
   }
 
   // 不是 DSH 登录态、也还没填 key → 露出 Key 输入行（别人拿到程序的第一道坎）
-  const needKey = !isCredit && !data.hasApiKey && data.source !== 'account'
+  const needKey = data.profileKind === 'dsh' && !data.hasApiKey && data.source !== 'account'
   keyRow.classList.toggle('hidden', !needKey)
 
   let tip = ''
   let tipWarn = false
   if (data.error) {
     tip = data.error
-    tipWarn = isCredit
+    tipWarn = isCredit || data.profileKind === 'custom'
   } else if (needKey && !data.directError) {
     tip = '没读到 DSH 登录态 —— 填个自己的 DeepSeek API Key 就能看余额'
     tipWarn = true
@@ -1376,20 +1386,49 @@ function closeDetail() {
 }
 
 // ── 连接目标 / 模型 / 推理 ──────────────────────────────
-function syncAgentUI() {
-  const target = cfg.target === 'wb' ? 'wb' : 'dsh'
-  ;[...segAgent.children].forEach((b) => b.classList.toggle('on', b.dataset.agent === target))
-  btnOpen.textContent = target === 'wb' ? '打开 WorkBuddy' : '打开 DSH'
+const KIND_LABEL = { dsh: 'DSH 账本', wb: 'WB 积分', custom: '手填' }
 
-  // 模型和推理只对 DSH 有效，选 WorkBuddy 时灰掉，别让人误以为能改
-  const dshOnly = target === 'dsh'
+/** 当前连的那个 Agent。配置坏掉时退回列表第一个，不让界面空掉 */
+function activeProfileOf() {
+  const list = Array.isArray(cfg.profiles) ? cfg.profiles : []
+  return list.find((p) => p.id === cfg.activeProfile) || list[0] || null
+}
+
+function renderAgentList() {
+  const list = Array.isArray(cfg.profiles) ? cfg.profiles : []
+  const cur = activeProfileOf()
+  agentList.innerHTML = ''
+  for (const p of list) {
+    const row = document.createElement('div')
+    row.className = 'agent-item' + (cur && p.id === cur.id ? ' on' : '')
+    row.dataset.id = p.id
+    row.innerHTML = '<i class="agent-dot"></i><span class="agent-name"></span>' +
+      '<span class="agent-kind"></span><button class="agent-edit" data-edit="1">改</button>'
+    // 名字是用户自己填的，用 textContent 落，别拼进 innerHTML
+    row.querySelector('.agent-name').textContent = p.name
+    row.querySelector('.agent-kind').textContent = KIND_LABEL[p.kind] || '手填'
+    agentList.appendChild(row)
+  }
+}
+
+function syncAgentUI() {
+  renderAgentList()
+  const p = activeProfileOf()
+  const kind = p ? p.kind : 'dsh'
+  btnOpen.textContent = '打开 ' + (p ? p.name : 'DSH')
+
+  // 模型和推理只对 DSH 有效：别的 Agent 的配置我们读不到，灰掉别让人白点
+  const dshOnly = kind === 'dsh'
   selModel.disabled = !dshOnly
   btnModelEdit.disabled = !dshOnly
   ;[...segEffort.children].forEach((b) => { b.disabled = !dshOnly })
   dshHint.className = 'hint'
   dshHint.style.color = ''
-  if (!dshOnly) dshHint.textContent = 'WorkBuddy 的模型在它自己的界面里选'
-  else dshHint.textContent = ''
+  dshHint.textContent = dshOnly
+    ? ''
+    : kind === 'wb'
+      ? 'WorkBuddy 的模型在它自己的界面里选'
+      : '自定义 Agent 读不到配置，余额靠手填'
   bindHoverResume()
 }
 
@@ -1439,10 +1478,15 @@ async function applyDsh(patch) {
   flashHint('已写入 DSH 配置，重启 DSH 才生效')
 }
 
-segAgent.addEventListener('click', async (e) => {
-  const btn = e.target.closest('button[data-agent]')
-  if (!btn) return
-  cfg = await window.pet.setConfig({ target: btn.dataset.agent })
+// 点列表：切换 / 点「改」进编辑
+agentList.addEventListener('click', async (e) => {
+  const row = e.target.closest('.agent-item')
+  if (!row) return
+  const id = row.dataset.id
+  if (e.target.closest('[data-edit]')) { openAgentEditor(id); return }
+  if (id === cfg.activeProfile) return
+  await window.pet.activateProfile(id)
+  cfg = await window.pet.getConfig()
   syncAgentUI()
   sound.click()
   // 立刻换成那一家的数：不能切了 WorkBuddy 还挂着 DeepSeek 的余额
@@ -1451,15 +1495,94 @@ segAgent.addEventListener('click', async (e) => {
   resumeIdle()
 })
 
-// 手填 WorkBuddy 积分
-document.getElementById('wbCreditsOk').addEventListener('click', async () => {
-  const raw = wbCredits.value.trim()
-  const n = raw === '' ? null : Number(raw)
-  if (raw !== '' && (!isFinite(n) || n < 0)) { flashHint('积分要填个非负数字', true); return }
-  cfg = await window.pet.setConfig({ wbCredits: n, wbCreditsAt: Date.now() })
+// ── Agent 编辑弹层 ──────────────────────────────────────
+let editingProfileId = null
+
+function openAgentEditor(id) {
+  pauseIdle()
+  const p = id ? (cfg.profiles || []).find((x) => x.id === id) : null
+  editingProfileId = p ? p.id : null
+  agentName.value = p ? p.name : ''
+  agentExe.value = p ? p.exe : ''
+  const kind = p ? p.kind : 'custom'
+  ;[...segKind.children].forEach((b) => b.classList.toggle('on', b.dataset.kind === kind))
+  agentDelete.classList.toggle('hidden', !p)
+  agentEditor.classList.remove('hidden')
+  agentName.focus()
+  agentName.select()
+}
+
+function closeAgentEditor() {
+  agentEditor.classList.add('hidden')
+  editingProfileId = null
+  resumeIdle()
+}
+
+async function afterProfilesChanged() {
+  cfg = await window.pet.getConfig()
+  syncAgentUI()
   const fresh = await window.pet.refreshData()
   render(fresh)
-  flashHint(n === null ? '已清空手填积分' : '已记住 ' + Math.round(n) + ' 积分')
+}
+
+segKind.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-kind]')
+  if (!b) return
+  ;[...segKind.children].forEach((x) => x.classList.toggle('on', x === b))
+  sound.click()
+})
+
+document.getElementById('agentPick').addEventListener('click', async () => {
+  const r = await window.pet.pickExe()
+  if (r && r.ok) agentExe.value = r.path
+})
+
+document.getElementById('agentOk').addEventListener('click', async () => {
+  const name = agentName.value.trim()
+  if (!name) { flashHint('给它起个名字', true); return }
+  const on = [...segKind.children].find((b) => b.classList.contains('on'))
+  const r = await window.pet.saveProfile({
+    id: editingProfileId,
+    name,
+    exe: agentExe.value.trim(),
+    kind: on ? on.dataset.kind : 'custom'
+  })
+  if (!r.ok) { flashHint('没存上：' + (r.error || '未知原因'), true); return }
+  closeAgentEditor()
+  await afterProfilesChanged()
+  flashHint('已保存，现在连的是「' + name + '」')
+})
+
+document.getElementById('agentCancel').addEventListener('click', closeAgentEditor)
+
+agentDelete.addEventListener('click', async () => {
+  if (!editingProfileId) return
+  const r = await window.pet.removeProfile(editingProfileId)
+  if (!r.ok) { flashHint('删不掉：' + (r.error || ''), true); return }
+  closeAgentEditor()
+  await afterProfilesChanged()
+  flashHint('已删掉')
+})
+
+btnAddAgent.addEventListener('click', () => openAgentEditor(null))
+
+;[agentName, agentExe].forEach((el) => el.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); document.getElementById('agentOk').click() }
+  if (e.key === 'Escape') closeAgentEditor()
+}))
+
+// 手填数值：存到当前那个 Agent 身上，多个 WorkBuddy 档可以各填各的
+document.getElementById('wbCreditsOk').addEventListener('click', async () => {
+  const p = activeProfileOf()
+  if (!p) return
+  const raw = wbCredits.value.trim()
+  const n = raw === '' ? null : Number(raw)
+  if (raw !== '' && (!isFinite(n) || n < 0)) { flashHint('要填个非负数字', true); return }
+  const r = await window.pet.setProfileManual(p.id, n)
+  if (!r.ok) { flashHint('没存上：' + (r.error || ''), true); return }
+  const fresh = await window.pet.refreshData()
+  render(fresh)
+  flashHint(n === null ? '已清空' : '已记住 ' + Math.round(n))
   resumeIdle()
 })
 
@@ -1536,7 +1659,8 @@ modelInput.addEventListener('keydown', (e) => {
 })
 
 btnOpen.addEventListener('click', () => {
-  window.pet.openAgent(cfg.target === 'wb' ? 'wb' : 'dsh')
+  const p = activeProfileOf()
+  window.pet.openAgent(p ? p.id : 'dsh')
 })
 
 btnDetail.addEventListener('click', openDetail)
@@ -1615,6 +1739,8 @@ function updateTilt(cx, cy) {
 }
 
 // ── 展开 / 收起 ─────────────────────────────────────────
+let openedAt = 0        // 上次展开的时刻：窗口变高会先抖一次 blur，别被它立刻收回去
+
 function setBubble(open) {
   if (open === bubbleOpen) {
     // 状态没变也要把主进程同步一次：主进程的 expanded 决定「允许不允许自己走动」，
@@ -1625,6 +1751,7 @@ function setBubble(open) {
   bubbleOpen = open
   chip.classList.toggle('open', open)
   if (open) {
+    openedAt = Date.now()
     window.pet.setExpanded(true)
     // 等窗口先长出来，再显示气泡，避免被小窗口裁一刀
     setTimeout(() => {
@@ -1669,11 +1796,17 @@ function bindHoverResume() {
 }
 
 // 主进程在窗口失焦（点了桌面别处）时通知收起
-window.pet.onCollapse(() => setBubble(false))
+window.pet.onCollapse(() => {
+  // 刚展开的 400ms 内不认 collapse：窗口撑高的瞬间 Windows 会先报一次失焦，
+  // 认了就会「点开又立刻收起」，看起来像点了没反应
+  if (Date.now() - openedAt < 400) return
+  setBubble(false)
+})
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    if (!modelEditor.classList.contains('hidden')) closeModelEditor()
+    if (!agentEditor.classList.contains('hidden')) closeAgentEditor()
+    else if (!modelEditor.classList.contains('hidden')) closeModelEditor()
     else setBubble(false)
   }
 })
@@ -2222,7 +2355,10 @@ window.__petSoundAll = () => {
 
 window.pet.onConfig((next) => {
   const skinChanged = !!next.skin && next.skin !== (cfg.skin || '')
+  const agentsChanged = JSON.stringify(next.profiles || []) !== JSON.stringify(cfg.profiles || []) ||
+    next.activeProfile !== cfg.activeProfile
   cfg = next
+  if (agentsChanged) syncAgentUI()          // 托盘/另一处改了 Agent 列表也要跟上
   applyScale(next.scale)
   relayout()
   if (skinChanged) applySkin(next.skin)      // 别处（托盘/另一处 UI）改了皮套也要跟上

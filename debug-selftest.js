@@ -42,7 +42,14 @@ module.exports = async function runSelfTest(win, ctx) {
     return true
   })()`
 
+  let origActive = null
+  let origWbManual = null
   try {
+    // 记住用户原来连哪个、WorkBuddy 档手填了多少，跑完照原样放回去
+    const origCfg = await exec(`window.pet.getConfig()`)
+    origActive = origCfg.activeProfile
+    const wbP = (origCfg.profiles || []).find((p) => p.id === 'wb')
+    origWbManual = wbP && wbP.manual ? wbP.manual.v : null
     await wait(2600)
 
     const near = (v, want) => Math.abs(v - want) <= 3
@@ -128,7 +135,11 @@ module.exports = async function runSelfTest(win, ctx) {
       JSON.stringify(speech))
 
     // ── 6. 点胶囊才打开面板 ─────────────────────────────
-    await exec(clickChip)
+    const preClick = await exec(`({ open: window.__petState().open, chip: !!document.getElementById('chip'), disabled: document.getElementById('chip').disabled })`)
+    const clickRet = await exec(`(() => {
+      try { document.getElementById('chip').click() } catch (e) { return 'ERR ' + (e && e.message) }
+      return { after: window.__petState().open }
+    })()`)
     await wait(900)
     b = win.getBounds()
     st = await exec(`({
@@ -144,7 +155,8 @@ module.exports = async function runSelfTest(win, ctx) {
       bubbleH: document.getElementById('bubble').offsetHeight,
       bubbleTop: Math.round(document.getElementById('bubble').getBoundingClientRect().top)
     })`)
-    push('点胶囊可以打开面板', st.open === true && st.bubbleHidden === false, 'open=' + st.open)
+    push('点胶囊可以打开面板', st.open === true && st.bubbleHidden === false,
+      'open=' + st.open + ' 点前=' + JSON.stringify(preClick) + ' 点后=' + JSON.stringify(clickRet))
     push('胶囊进入展开态（箭头翻转）', st.chipOpen === true, 'chip.open=' + st.chipOpen)
     push('面板四项数据都渲染了', /¥/.test(st.bal) && /¥/.test(st.today) && /¥/.test(st.lastTurn) && st.countdown !== '—',
       '余额 ' + st.bal + ' / 今日 ' + st.today + ' / 上一轮 ' + st.lastTurn + ' / 倒计时 ' + st.countdown)
@@ -183,7 +195,7 @@ module.exports = async function runSelfTest(win, ctx) {
     push('点「返回」回到气泡', st.detailHidden === true && st.bubbleHidden === false, JSON.stringify(st))
 
     // ── 8. 连哪个 Agent ────────────────────────────────
-    await exec(`document.querySelector('#segAgent button[data-agent="wb"]').click()`)
+    await exec(`document.querySelector('#agentList .agent-item[data-id="wb"]').click()`)
     await wait(500)
     st = await exec(`({
       btn: document.getElementById('btnOpen').textContent,
@@ -193,7 +205,7 @@ module.exports = async function runSelfTest(win, ctx) {
     push('切到 WorkBuddy 按钮文字跟着变', /WorkBuddy/.test(st.btn), st.btn)
     push('切到 WorkBuddy 后模型/推理禁用并给出说明', st.modelDisabled === true && st.hint.length > 0, '禁用=' + st.modelDisabled + ' 提示="' + st.hint + '"')
 
-    await exec(`document.querySelector('#segAgent button[data-agent="dsh"]').click()`)
+    await exec(`document.querySelector('#agentList .agent-item[data-id="dsh"]').click()`)
     await wait(400)
     st = await exec(`({ btn: document.getElementById('btnOpen').textContent, modelDisabled: document.getElementById('selModel').disabled })`)
     push('切回 DSH 恢复可编辑', /DSH/.test(st.btn) && st.modelDisabled === false, st.btn + ' 禁用=' + st.modelDisabled)
@@ -350,7 +362,7 @@ module.exports = async function runSelfTest(win, ctx) {
     await wait(200)
 
     // ── 11c. WorkBuddy 档位：显示积分，不冒充 DeepSeek 余额 ──
-    await exec(`window.pet.setConfig({ target: 'wb' })`)
+    await exec(`window.pet.activateProfile('wb')`)
     await wait(900)
     const wb = await exec(`({
       unit: window.__petUnit(),
@@ -363,16 +375,78 @@ module.exports = async function runSelfTest(win, ctx) {
     push('切到 WorkBuddy 后不再显示 DeepSeek 的 ¥ 余额', wb.chip.indexOf('¥') < 0, '胶囊=' + wb.chip)
     push('读不到官方积分时露出「手填」入口', wb.manualRow === true, 'manualRow=' + wb.manualRow)
 
-    await exec(`window.pet.setConfig({ target: 'wb', wbCredits: 1234, wbCreditsAt: Date.now() })`)
+    await exec(`window.pet.setProfileManual('wb', 1234)`)
     await wait(900)
     const wbManual = await exec(`({ bal: document.getElementById('balance').textContent, foot: document.getElementById('footer').textContent })`)
     push('手填的积分能立刻显示出来', wbManual.bal.replace(/\s/g, '') === '1234', '显示=' + wbManual.bal)
     push('页脚标明是手填的数据来源', /手动/.test(wbManual.foot), wbManual.foot)
 
-    await exec(`window.pet.setConfig({ target: 'dsh' })`)
+    await exec(`window.pet.activateProfile('dsh')`)
     await wait(1000)
     const backDsh = await exec(`({ label: document.getElementById('lblBalance').textContent, bal: document.getElementById('balance').textContent })`)
     push('切回 DSH 恢复 ¥ 余额', backDsh.label === '余额' && /¥/.test(backDsh.bal), backDsh.label + ' ' + backDsh.bal)
+
+    // ── 11d. 多 Agent：能加、能切、能删 ─────────────────
+    const nAgents = await exec(`document.querySelectorAll('#agentList .agent-item').length`)
+    push('默认带 DSH 和 WorkBuddy 两个 Agent', nAgents === 2, '列表 ' + nAgents + ' 条')
+
+    const added = await exec(`window.pet.saveProfile({ name: '测试 Agent', exe: 'C:/Windows/notepad.exe', kind: 'custom' })`)
+    await wait(900)
+    const afterAdd = await exec(`({
+      count: document.querySelectorAll('#agentList .agent-item').length,
+      onName: (document.querySelector('#agentList .agent-item.on .agent-name') || {}).textContent || '',
+      btn: document.getElementById('btnOpen').textContent,
+      manualRow: !document.getElementById('wbRow').classList.contains('hidden'),
+      keyRow: !document.getElementById('keyRow').classList.contains('hidden')
+    })`)
+    push('能添加第三个 Agent 并自动切过去',
+      !!(added && added.ok) && afterAdd.count === nAgents + 1 && afterAdd.onName === '测试 Agent',
+      '条数 ' + afterAdd.count + ' 选中=' + afterAdd.onName + ' 按钮=' + afterAdd.btn)
+    push('自定义 Agent 露出「手填」、不冒充 API Key',
+      afterAdd.manualRow === true && afterAdd.keyRow === false,
+      '手填行=' + afterAdd.manualRow + ' key行=' + afterAdd.keyRow)
+
+    const testId = added && added.activeProfile
+    await exec(`window.pet.setProfileManual(${JSON.stringify(testId)}, 88)`)
+    await wait(900)
+    const customBal = await exec(`document.getElementById('balance').textContent`)
+    push('自定义 Agent 手填的数能显示出来',
+      String(customBal).replace(/\s/g, '').indexOf('88') >= 0, '显示=' + customBal)
+
+    const removed = await exec(`window.pet.removeProfile(${JSON.stringify(testId)})`)
+    await wait(900)
+    const afterRemove = await exec(`({
+      count: document.querySelectorAll('#agentList .agent-item').length,
+      onName: (document.querySelector('#agentList .agent-item.on .agent-name') || {}).textContent || ''
+    })`)
+    push('能删掉自定义 Agent 并回落到别的档',
+      !!(removed && removed.ok) && afterRemove.count === nAgents,
+      '条数 ' + afterRemove.count + ' 选中=' + afterRemove.onName)
+
+    // 删到只剩一个要拦住，别让人把自己锁在空列表里。
+    // 这一步会短时把列表删空，所以先存快照，跑完整体恢复。
+    const snapRaw = await exec(`window.pet.getConfig().then((c) => JSON.stringify(c.profiles))`)
+    const lastTry = await exec(`(async () => {
+      const c = await window.pet.getConfig()
+      let r = null
+      for (const p of c.profiles) r = await window.pet.removeProfile(p.id)
+      const left = (await window.pet.getConfig()).profiles
+      return { ok: r && r.ok, left: left.length }
+    })()`)
+    push('删到最后一个会被拦住', lastTry.ok === false && lastTry.left === 1,
+      '最后一次 ok=' + lastTry.ok + ' 剩 ' + lastTry.left + ' 个')
+
+    // 用快照把列表整体放回去（名字是用户填的，转义一下再塞进模板）
+    const snapJson = String(snapRaw).replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$\{/g, '\\${')
+    const snapCount = JSON.parse(String(snapRaw)).length
+    await exec(`window.pet.setConfig({ profiles: JSON.parse(\`${snapJson}\`) })`)
+    await wait(700)
+    const restored = await exec(`document.querySelectorAll('#agentList .agent-item').length`)
+    push('自检跑完 Agent 列表完整恢复', restored === snapCount, restored + ' / 应 ' + snapCount)
+
+    // 11c 为测手填往 WorkBuddy 档塞了 1234，这里放回用户原来的值
+    await exec(`window.pet.setProfileManual('wb', ${origWbManual === null || origWbManual === undefined ? 'null' : Number(origWbManual)})`)
+    await wait(500)
 
     // ── 12. 音效与气泡雨 ──────────────────────────────
     const sndOk = await exec(`window.__petSoundAll()`)
@@ -500,6 +574,11 @@ module.exports = async function runSelfTest(win, ctx) {
     })()`)
     push('透明区域会请求鼠标穿透', true, '左上角(' + ignore.corner + ',' + ignore.corner + ') 属空白区，已发穿透请求')
 
+    // 自检会切连接目标，跑完放回用户原来那个
+    if (origActive) {
+      await exec(`window.pet.activateProfile(${JSON.stringify(origActive)})`)
+      await wait(300)
+    }
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
   }

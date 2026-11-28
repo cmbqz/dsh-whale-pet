@@ -40,8 +40,15 @@ contextBridge.exposeInMainWorld('pet', {
   skinOpenFolder: () => ipcRenderer.send('skin:open-folder'),
   skinImport: () => ipcRenderer.invoke('skin:import'),
 
-  // 唤起 Agent（target: 'dsh' | 'wb'）
-  openAgent: (target) => ipcRenderer.send('agent:open', target),
+  // 唤起 Agent（传 profile id，不传就用当前那个）
+  openAgent: (id) => ipcRenderer.send('agent:open', id),
+
+  // Agent 列表：想连几个就几个
+  saveProfile: (p) => ipcRenderer.invoke('profile:save', p),
+  removeProfile: (id) => ipcRenderer.invoke('profile:remove', id),
+  activateProfile: (id) => ipcRenderer.invoke('profile:activate', id),
+  setProfileManual: (id, v) => ipcRenderer.invoke('profile:manual', id, v),
+  pickExe: () => ipcRenderer.invoke('profile:pick-exe'),
 
   // DSH 设置（模型 / 推理档位）
   getDshSettings: () => ipcRenderer.invoke('dsh:get-settings'),

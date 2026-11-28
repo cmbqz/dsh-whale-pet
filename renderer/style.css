@@ -791,6 +791,130 @@ html, body {
 
 #modelEditor.hidden { display: none; }
 
+/* ── Agent 列表 ───────────────────────────────────────────── */
+.agent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.agent-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px 5px 8px;
+  background: rgba(74, 95, 193, 0.05);
+  border: 1.5px solid rgba(74, 95, 193, 0.16);
+  border-radius: 9px;
+  cursor: pointer;
+  transition: all 0.13s ease;
+}
+.agent-item:hover { background: rgba(74, 95, 193, 0.12); }
+.agent-item:active { transform: scale(0.99); }
+.agent-item.on {
+  background: var(--indigo);
+  border-color: var(--indigo);
+}
+.agent-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: rgba(74, 95, 193, 0.35);
+}
+.agent-item.on .agent-dot { background: #fff; }
+.agent-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-item.on .agent-name { color: #fff; }
+.agent-kind {
+  flex: none;
+  font-size: 9.5px;
+  color: var(--ink-soft);
+  opacity: 0.7;
+}
+.agent-item.on .agent-kind { color: rgba(255, 255, 255, 0.82); }
+.agent-edit {
+  flex: none;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-family: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  opacity: 0.55;
+  cursor: pointer;
+  transition: opacity 0.13s ease;
+}
+.agent-edit:hover { opacity: 1; }
+.agent-item.on .agent-edit { color: #fff; border-color: rgba(255, 255, 255, 0.65); }
+.add-agent { width: 100%; }
+
+/* ── Agent 编辑弹层 ──────────────────────────────────────── */
+#agentEditor {
+  position: absolute;
+  right: 8px;
+  bottom: 272px;
+  width: 328px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  background: var(--paper);
+  border: 2.5px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 8px 20px rgba(43, 58, 103, 0.2);
+  z-index: 10;
+}
+#agentEditor.hidden { display: none; }
+.ae-head {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.ae-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ae-row .label.w { flex: none; }
+.ae-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 7px;
+  font-size: 11px;
+  font-family: inherit;
+  color: var(--ink);
+  background: #fff;
+  border: 1.5px solid rgba(74, 95, 193, 0.35);
+  border-radius: 8px;
+  outline: none;
+  user-select: text;
+}
+.ae-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.ae-gap { flex: 1; }
+.mini.danger {
+  color: #c0392b;
+  border-color: rgba(192, 57, 43, 0.42);
+}
+.mini.danger:hover {
+  background: rgba(192, 57, 43, 0.12);
+  border-color: #c0392b;
+}
+
 #modelInput {
   flex: 1;
   min-width: 0;
