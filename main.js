@@ -115,6 +115,8 @@ const DEFAULT_CONFIG = {
   activeProfile: 'dsh',    // 当前连的是列表里的哪一个（id）
   sound: true,             // 点击/展开的音效（本地合成，不联网）
   say: true,               // 角色会不会冒出小台词
+  remind: true,            // 到点提个醒：连着坐满 50 分钟喊你起身喝水；每天 22 点报一句今日小结
+  remindEvery: 50,         // 坐多久提醒一次（分钟），托盘里可改
   scale: 1,                // 角色大小（0.55 ~ 2.0 连续可调，窗口按同一比例缩放）
   roam: true,              // 允许它自己在桌面底部走动（是真的在移动窗口，不是原地抖动）
   // 常用动作：auto = 随它自己；其余值是它「更爱做」的那个姿势。
@@ -235,6 +237,9 @@ function readMood() {
       pet: Number(raw.pet) || 0,
       annoy: Number(raw.annoy) || 0,
       bore: Number(raw.bore) || 0,
+      // 累计摸头次数：只增不减，用来算亲密度等级。
+      // 它跟情绪不一样 —— 情绪过一夜会淡，这个是你真的摸过多少下。
+      pats: Math.max(0, Math.floor(Number(raw.pats) || 0)),
       at: Number(raw.at) || 0
     }
   } catch {
@@ -590,6 +595,17 @@ function pricingState(now = new Date()) {
 const pad2 = (n) => String(n).padStart(2, '0')
 const dayKey = (d) => d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())
 
+/** 纯函数：给定账本事件，算其中落在高峰时段的花费。
+ *  口径只写这一份 —— 面板上的「峰时贵了多少」和自检用的是同一段逻辑。 */
+function peakSpendOf(events) {
+  let sum = 0
+  for (const e of (Array.isArray(events) ? events : [])) {
+    const ts = Number(e && e.ts)
+    if (ts > 0 && isPeakAt(beijingNow(new Date(ts)))) sum += Number(e.cost) || 0
+  }
+  return sum
+}
+
 function readLedger() {
   try {
     const raw = JSON.parse(fs.readFileSync(LEDGER_FILE, 'utf8'))
@@ -613,6 +629,11 @@ function readLedger() {
     }
     const todayByModel = [...acc.values()].sort((a, b) => b.cost - a.cost)
 
+    // 峰时到底花了多少：账本每条记录都带 ts，按它反推当时是峰还是谷。
+    // 峰价正好是谷价的 2 倍（输入/输出/命中三档都是），所以「这部分挪到谷时」
+    // 省下的钱就是它的一半 —— 这是算出来的，不是估的。
+    const peakCost = peakSpendOf(todayEvents)
+
     // 近 7 天趋势
     const history = (raw.history && typeof raw.history === 'object') ? raw.history : {}
     const week = []
@@ -633,6 +654,9 @@ function readLedger() {
         : null,
       turnCount: todayEvents.length,
       todayByModel,
+      // 今日高峰时段花掉的钱，以及「挪到谷时能省多少」= 一半
+      peakCost,
+      peakSaving: peakCost / 2,
       recentEvents: events.slice(-8).reverse().map((e) => ({
         ts: Number(e.ts || 0),
         model: e.model || '未知',
@@ -648,6 +672,7 @@ function readLedger() {
     return {
       balance: null, todayUsage: null, source: 'none',
       lastTurn: null, turnCount: 0, todayByModel: [], recentEvents: [], week: [],
+      peakCost: 0, peakSaving: 0,
       error: '还没读到 DSH 的账本（DSH 没跑过或插件没装）'
     }
   }
@@ -1182,6 +1207,7 @@ function applyBounds(next) {
   x = Math.min(Math.max(x, wa.x), wa.x + wa.width - w)
   y = Math.min(Math.max(y, wa.y), wa.y + wa.height - h)
 
+  if (process.env.PET_SELFTEST) console.log('AB ' + JSON.stringify({ next, w, h, k: scaleFactor(), ax, ay, x, y }))
   win.setBounds({ x, y, width: w, height: h })
 }
 
@@ -1234,7 +1260,7 @@ function createWindow() {
   if (process.env.PET_SELFTEST) {
     win.webContents.once('did-finish-load', () => {
       const runSelfTest = require('./debug-selftest')
-      runSelfTest(win, { app, LEDGER_FILE, pricingState }).catch((e) => {
+      runSelfTest(win, { app, LEDGER_FILE, pricingState, peakSpendOf, beijingNow, isPeakAt }).catch((e) => {
         console.error('自检异常:', e)
         app.quit()
       })
@@ -2029,7 +2055,13 @@ function showHelp() {
       '',
       '它会自己有事做：累了趴下、困了睡（冒 Zzz）、',
       '无聊了在桌面上侧身走来走去、偶尔伸个懒腰。',
-      '摸太多它会烦，长时间没人理它会无聊。'
+      '摸太多它会烦，长时间没人理它会无聊。',
+      '',
+      '养成：摸头攒亲密度（面板「角色」旁边看等级），升级会撒爱心。',
+      '健康：连着坐满 50 分钟它会喊你起来喝水，每天最多三次；',
+      '      每天 22 点报一句今日小结（花了多少、占预算几成）。',
+      '智能：面板最下面「模型」那块可以填自己的 API Key，',
+      '      打开「让它说话」后台词由模型现编（默认关闭，关着不花钱）。'
     ].join('\n')
   })
 }
@@ -2107,6 +2139,19 @@ function buildTrayMenu() {
           type: 'checkbox',
           checked: !!config.say,
           click: (item) => updateConfig({ say: item.checked })
+        },
+        {
+          label: '到点提个醒（坐久了 / 22 点小结）',
+          type: 'checkbox',
+          checked: config.remind !== false,
+          click: (item) => updateConfig({ remind: item.checked })
+        },
+        {
+          label: '坐多久提醒一次（当前 ' + (config.remindEvery || 50) + ' 分钟）',
+          submenu: [30, 50, 90, 120].map((v) => ({
+            label: v + ' 分钟' + ((config.remindEvery || 50) === v ? '   ✓' : ''),
+            click: () => updateConfig({ remindEvery: v })
+          }))
         }
       ]
     },

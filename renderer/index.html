@@ -37,11 +37,22 @@
 
       <div id="tip" class="tip"></div>
 
-      <!-- 数据源：没登录过 DSH 的人，填自己的 API Key 也能读余额 -->
-      <div id="keyRow" class="row hidden">
-        <span class="label w">API Key</span>
-        <input id="apiKeyInput" class="sel" type="password" placeholder="sk-… 填了才能读余额" autocomplete="off" />
-        <button id="apiKeyOk" class="mini solid">存</button>
+      <!-- 智能：填自己的 API Key 之后，台词可以由模型现编。
+           默认关着 —— 关着的时候一句模型都不调，仍然是零 token。
+           入口做成常驻一行（不是藏起来），因为「找不到在哪填 Key」是真实反馈过的问题。 -->
+      <div class="row ai-row">
+        <span class="label w">智能</span>
+        <button id="btnAi" class="mini" title="开启后每句台词都是一次模型调用（花钱）">让它说话</button>
+        <button id="btnAiKey" class="mini" title="填 deepseek 的 API Key">填 Key</button>
+        <span id="aiBadge" class="sub">关 · 不花钱</span>
+      </div>
+      <div id="aiBox" class="hidden">
+        <div id="keyRow" class="row hidden">
+          <span class="label w">API Key</span>
+          <input id="apiKeyInput" class="sel" type="password" placeholder="sk-… 填了才能读余额" autocomplete="off" />
+          <button id="apiKeyOk" class="mini solid">存</button>
+        </div>
+        <div id="aiHint" class="hint"></div>
       </div>
 
       <!-- 手填数值：WorkBuddy 没开放积分接口；自定义 Agent 没有可读来源，都靠这一行 -->
@@ -78,7 +89,7 @@
 
       <!-- 角色大小：无级拖动，拖到哪立刻多大 -->
       <div class="sect">
-        <div class="sect-title">角色</div>
+        <div class="sect-title">角色<span id="lvTag" class="lv-tag" title="摸头攒的亲密度"></span></div>
         <div class="row size-row">
           <span class="label w">大小</span>
           <button id="sizeMinus" class="stepbtn" title="小一点">－</button>
@@ -125,6 +136,7 @@
 
       <div class="sect-title">近 7 天</div>
       <div id="weekChart" class="week"></div>
+      <div id="peakNote" class="peak-note hidden"></div>
 
       <div id="detailFoot" class="footer"></div>
       <div id="detailArrow" class="arrow"></div>

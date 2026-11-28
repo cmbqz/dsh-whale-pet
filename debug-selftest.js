@@ -560,9 +560,11 @@ module.exports = async function runSelfTest(win, ctx) {
     // 预算给到 5 秒：窗口缩放是主进程动画，机器忙的时候 3 秒偶尔不够，
     // 会读到中途值误报（跑两遍一遍过一遍挂，最消耗信任的就是这种 flake）
     const bBig = await waitBounds(Math.round(b0.width * kBig), Math.round(b0.height * kBig), 5000)
+    const dbgWin = await exec(`({ iw: innerWidth, ih: innerHeight, open: window.__petState().open })`)
     push('改大小后窗口按比例放大',
       near(bBig.width, Math.round(b0.width * kBig)) && near(bBig.height, Math.round(b0.height * kBig)),
-      bBig.width + 'x' + bBig.height + ' 期望 ' + Math.round(b0.width * kBig) + 'x' + Math.round(b0.height * kBig))
+      bBig.width + 'x' + bBig.height + ' 期望 ' + Math.round(b0.width * kBig) + 'x' + Math.round(b0.height * kBig) +
+      ' · 内容 ' + dbgWin.iw + 'x' + dbgWin.ih + ' 展开=' + dbgWin.open)
     const tf = await exec(`getComputedStyle(document.getElementById('stage')).transform`)
     push('缩放已应用到舞台', tf !== 'none', 'transform=' + tf)
 
@@ -1004,7 +1006,104 @@ module.exports = async function runSelfTest(win, ctx) {
       work.offDuty.pct === '' && !!work.offDuty.label,
       '谷时 「' + work.offDuty.label + '」，条=' + (work.offDuty.pct || '无'))
 
-    // ── 17. 走动租约：通知没来也要自己收回站姿（修「侧着身僵住」）─────────
+    // ── 18. 养成 / 到点提醒 / 智能入口 ───────────────────
+    // 这三样都得「等一小时」「等到 22 点」「点开面板」才看得见，所以全走注入接口。
+    const lv = await exec(`(async () => {
+      const saved = await window.pet.getMood()
+      const savedPats = Math.max(0, Number((saved && saved.pats) || 0))
+      const zero = window.__petPats(0)
+      let last = zero
+      for (let i = 0; i < 15; i++) last = window.__petNotePat()
+      const at3 = window.__petPats(30)
+      // 这是你的真实存档，不能因为跑一遍自检就把等级抬上去：摸头数原样放回
+      const back = window.__petPats(savedPats)
+      await window.pet.saveMood({ pet: (saved && saved.pet) || 0, annoy: 0, bore: (saved && saved.bore) || 0, pats: savedPats })
+      return { zero, last, at3, back }
+    })()`)
+    push('摸头攒亲密度：0 下不挂等级、15 下升到 Lv.2',
+      lv.zero.tag === '' && lv.last.level === 2 && lv.last.tag === 'Lv.2',
+      '0 下标签=' + JSON.stringify(lv.zero.tag) + ' · 15 下=' + lv.last.tag)
+    push('等级按 15 下一级线性算（30 下 = Lv.3）',
+      lv.at3.level === 3 && lv.at3.tag === 'Lv.3', '30 下=' + lv.at3.tag)
+
+    const dutyRes = await exec(`(() => {
+      window.__petQuiet(true)
+      window.__petSetState('stand')
+      window.__petSetPeak(true)
+      window.__petDutyReset()
+      const every = window.__petDutyState().every          // 读当前设置（托盘里可改 30/50/90/120）
+      const base = window.__petDutyTick(every - 1)         // 差一秒，不该喊
+      const one = window.__petDutyTick(1)                  // 满一个周期
+      const said = document.getElementById('speech').textContent
+      const two = window.__petDutyTick(every)
+      const three = window.__petDutyTick(every)
+      const four = window.__petDutyTick(every)             // 第 4 次到顶了
+      window.__petDutyReset()
+      window.__petSetPeak(false)
+      const valley = window.__petDutyTick(every)           // 谷时不计时
+      window.__petSetPeak(true)
+      window.__petDutyReset()
+      return { base, one, said, two, three, four, valley, every }
+    })()`)
+    push('连着坐满一个周期喊一次起身（差一秒不喊）',
+      dutyRes.base.fired === 0 && dutyRes.one.fired === 1 && !!dutyRes.said,
+      '周期 ' + Math.round(dutyRes.every / 60) + ' 分：差 1 秒→' + dutyRes.base.fired +
+      ' 次，坐满→' + dutyRes.one.fired + ' 次，台词=「' + dutyRes.said + '」')
+    push('一天最多喊三次，第四次不再喊',
+      dutyRes.four.fired === 3, '第四次后累计=' + dutyRes.four.fired)
+    push('谷时不计入在岗时长（不喊人起来上班）',
+      dutyRes.valley.fired === 0, '谷时 tick 3000 秒→喊了 ' + dutyRes.valley.fired + ' 次')
+
+    const summary = await exec(`(() => {
+      const fake = { todayUsage: 3.2, dailyBudget: 5, peakSaving: 0.4 }
+      const a = window.__petSummary(22, true, fake)
+      const b = window.__petSummary(22, false, fake)     // 同一天第二遍不该再念
+      const c = window.__petSummary(15, true, fake)      // 不是 22 点
+      return { a, b, c }
+    })()`)
+    push('22 点报今日小结：金额和预算占比都对',
+      summary.a.spoke === true && /¥3\.20/.test(String(summary.a.speech || '')) &&
+      /64%/.test(String(summary.a.speech || '')),
+      '「' + summary.a.speech + '」')
+    push('小结一天只念一次，别的点不念',
+      summary.b.spoke === false && summary.c.spoke === false,
+      '同日第二遍=' + summary.b.spoke + ' · 15 点=' + summary.c.spoke)
+
+    if (typeof ctx.peakSpendOf === 'function') {
+      const events = [
+        { ts: Date.parse('2026-11-25T10:00:00+08:00'), cost: 1.2 },   // 周三上午 = 峰
+        { ts: Date.parse('2026-11-28T10:00:00+08:00'), cost: 3.0 },   // 周六 = 谷
+        { ts: Date.parse('2026-11-25T20:00:00+08:00'), cost: 0.8 }    // 周三晚上 = 谷
+      ]
+      const peak = ctx.peakSpendOf(events)
+      push('峰时溢价只累加高峰时段那几条（1.2，不是 5.0）',
+        Math.abs(peak - 1.2) < 1e-9,
+        '算出=' + peak.toFixed(4) + '，期望 1.2000')
+    }
+
+    const aiUi = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      window.__petOpen()                       // 这一行在气泡里，不展开量不到高度
+      await w(500)
+      const rowVisible = (document.querySelector('.ai-row') || { offsetHeight: 0 }).offsetHeight > 0
+      const before = window.__petAi()
+      document.getElementById('btnAiKey').click()
+      const open = window.__petAi()
+      document.getElementById('btnAiKey').click()
+      const closed = window.__petAi()
+      window.__petClose()
+      return { before, rowVisible, open, closed }
+    })()`)
+    push('「智能」入口常驻一行，不用先登录也能找到',
+      aiUi.rowVisible === true && /关|开/.test(String(aiUi.before.badge)),
+      '这一行高=' + aiUi.rowVisible + ' 徽标=「' + aiUi.before.badge + '」')
+    push('点「填 Key」才展开输入框，再点收起',
+      aiUi.open.box === true && aiUi.open.keyRow === true && aiUi.closed.box === false,
+      '展开=' + aiUi.open.box + '/输入行=' + aiUi.open.keyRow + ' 收起=' + aiUi.closed.box)
+    await wait(900)      // 面板刚开关过，等窗口尺寸收敛再做下一步
+
+
+    // ── 19. 走动租约：通知没来也要自己收回站姿（修「侧着身僵住」）─────────
     const walkLease = await exec(`(async () => {
       const w = (ms) => new Promise(r => setTimeout(r, ms))
       window.__petQuiet(true)              // 别让它在测试中途自己切走了
@@ -1021,7 +1120,7 @@ module.exports = async function runSelfTest(win, ctx) {
       return { before, stuck, healed }
     })()`)
     push('走动中会用侧身走路帧（不是站着原地踏步）',
-      walkLease.stuck.walking === true && walkLease.stuck.clip === 'walk',
+      walkLease.stuck.walking === true && /^walk(_l)?$/.test(String(walkLease.stuck.clip)),
       '伪造卡死现场 → walking=' + walkLease.stuck.walking + ' clip=' + walkLease.stuck.clip)
     push('收不到「走完了」也会自己收回站姿（侧身卡死的兜底）',
       walkLease.healed.walking === false && walkLease.healed.clip === 'stand',

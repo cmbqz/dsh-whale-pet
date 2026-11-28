@@ -1167,3 +1167,45 @@ html, body {
   color: rgba(90, 104, 144, 0.8);
   padding: 4px 0 8px;
 }
+
+/* ── 智能（API Key / 让它说话）─────────────────────────
+   入口常驻一行，不再藏起来：之前只在「没登录 DSH」时冒出来，
+   结果想开模型的人根本找不到在哪填 Key。 */
+.ai-row { gap: 6px; }
+.ai-row .mini { flex-shrink: 0; }
+.ai-row #aiBadge { margin-left: auto; }
+.ai-row #aiBadge.on { color: #b26a00; font-weight: 700; }
+#aiBox { padding: 2px 0 4px; }
+#aiBox.hidden { display: none; }
+#aiBox .hint {
+  margin-top: 4px;
+  padding: 0 2px 2px;
+  font-size: 9.5px;
+  line-height: 1.45;
+}
+
+/* 亲密度等级：挂在「角色」标题右边，不额外占一行 */
+.lv-tag {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 7px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0;
+  color: #fff;
+  background: linear-gradient(180deg, #f0a1b6, #d9738f);
+  opacity: 0.92;
+}
+.lv-tag:empty { display: none; }
+
+/* 峰时溢价：明细里那行小字 */
+.peak-note {
+  margin-top: 12px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(240, 161, 60, 0.10);
+  font-size: 9.5px;
+  line-height: 1.5;
+  color: #9a6516;
+}
+.peak-note.hidden { display: none; }

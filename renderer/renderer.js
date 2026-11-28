@@ -64,6 +64,12 @@ const wbCredits = document.getElementById('wbCredits')
 const manualLabel = document.getElementById('manualLabel')
 const keyRow = document.getElementById('keyRow')
 const apiKeyInput = document.getElementById('apiKeyInput')
+const aiBox = document.getElementById('aiBox')
+const aiBadge = document.getElementById('aiBadge')
+const aiHint = document.getElementById('aiHint')
+const btnAi = document.getElementById('btnAi')
+const lvTag = document.getElementById('lvTag')
+const peakNote = document.getElementById('peakNote')
 const lblBalance = document.getElementById('lblBalance')
 
 const agentList = document.getElementById('agentList')
@@ -730,7 +736,12 @@ const I18N = {
     },
     // 头顶胶囊的文案。峰时用 work / ending，谷时按 valleyKind 取一个
     bar: { work: '上班中', ending: '快下班了', night: '睡觉中', before: '还没上班',
-           lunch: '午休', after: '下班了', weekend: '周末休息', holiday: '假期' }
+           lunch: '午休', after: '下班了', weekend: '周末休息', holiday: '假期' },
+    // 到点提醒：连着坐满 50 分钟喊一次（每天最多三次）
+    dutyRest: ['坐了一个小时了，起来走两步？', '喝口水吧，我陪你歇两分钟', '眼睛也累了，看看远处', '站起来伸个懒腰，就十秒'],
+    // 每天 22 点的小结。{today} 今日花费 / {pct} 占预算百分比 / {save} 峰时挪到谷时能省多少
+    summary: ['今天花了 {today}，占预算 {pct}%', '今日 {today}（预算 {pct}%），可以收工了', '今天 {today}，预算用掉 {pct}%'],
+    levelUp: ['亲密度到 {lv} 级了！', '我们又熟了一点…{lv} 级', '嗯…{lv} 级，继续']
   },
   en: {
     hello: ["I'm here — balance {bal}", 'Spent {today} today', 'Off-peak now, good time for heavy jobs', 'Tap the little pill at bottom-left for details', "Call me anytime, I'm not going anywhere"],
@@ -758,7 +769,10 @@ const I18N = {
       crawl: ['Bored, doing laps', 'Moving elsewhere', 'Looking around', 'Stretching my limbs']
     },
     bar: { work: 'Working', ending: 'Almost off', night: 'Asleep', before: 'Before shift',
-           lunch: 'Lunch break', after: 'Off duty', weekend: 'Weekend', holiday: 'Holiday' }
+           lunch: 'Lunch break', after: 'Off duty', weekend: 'Weekend', holiday: 'Holiday' },
+    dutyRest: ['An hour already — stretch your legs?', 'Grab some water, take two minutes', 'Eyes need a break too', 'Stand up and stretch, ten seconds'],
+    summary: ['Spent {today} today, {pct}% of budget', 'Today: {today} ({pct}% of budget)', 'Used {pct}% of budget — {today} so far'],
+    levelUp: ['Bond level {lv}!', 'We know each other a bit better… level {lv}', 'Level {lv} now']
   },
   ja: {
     hello: ['いるよ、残高 {bal}', '今日は {today} 使った', '今はオフピーク、重い作業に向いてる', '左下の小さいカプセルで明細が見られる', '呼んでくれればいつでも'],
@@ -786,7 +800,10 @@ const I18N = {
       crawl: ['ひま、ちょっと歩く', '場所を変えよう', 'あたりを見てくる', '手足を動かす']
     },
     bar: { work: '勤務中', ending: 'もうすぐ退勤', night: '寝てる', before: '始業前',
-           lunch: 'お昼休み', after: '退勤', weekend: '週末', holiday: '休み' }
+           lunch: 'お昼休み', after: '退勤', weekend: '週末', holiday: '休み' },
+    dutyRest: ['一時間たったよ、少し歩こう？', 'お水飲んで、2分休憩', '目も疲れたね、遠くを見て', '立ち上がって伸びをしよう'],
+    summary: ['今日は {today} 使ったよ、予算の {pct}%', '今日 {today}（予算 {pct}%）', '予算の {pct}% 使用、今日は {today}'],
+    levelUp: ['なかよし度 {lv} になった！', 'また少し仲良くなった…{lv} 級', 'うん…{lv} 級']
   }
 }
 
@@ -815,6 +832,14 @@ function fill(line) {
   return String(line || '')
     .replace('{bal}', money(lastSnapshot && lastSnapshot.balance))
     .replace('{today}', money(lastSnapshot && lastSnapshot.todayUsage))
+}
+
+/** 多占位符台词：{bal}/{today} 之外还能填 {lv} {pct} {save}。
+ *  split/join 而不是 replace：同一条台词里同一个占位符出现两次也都能换掉。 */
+function tplText(line, vars) {
+  let s = fill(line)
+  for (const k of Object.keys(vars || {})) s = s.split('{' + k + '}').join(String(vars[k]))
+  return s
 }
 
 let speechTimer = null
@@ -1028,6 +1053,71 @@ function tickHourReport() {
   if (key !== barHourKey) { barHourKey = key; barReport() }
 }
 
+// ── 到点提醒（坐久了 / 每天小结）──────────────────────────
+// 桌宠最该管的其实不是余额，是「人」。这里不弹系统通知、不抢焦点、不发声音吵你，
+// 只在角色头顶冒一句，跟它平时说话走同一个通道 —— 不打断手上的事。
+// 规则简单到不用解释：连着在岗 50 分钟提一次，一天最多三次；22 点报一句今日小结。
+const DUTY_MAX_PER_DAY = 3
+const duty = { sec: 0, fired: 0, day: '' }
+let summaryDay = ''
+// 小结说过没有要跨重启记住，否则晚上重开一次就又念一遍
+try { summaryDay = localStorage.getItem('summaryDay') || '' } catch { summaryDay = '' }
+
+/** 坐多久提醒一次：托盘里可改（30/50/90/120 分），这里做范围兜底 */
+function dutyEverySec() {
+  const m = Number(cfg.remindEvery)
+  const min = isFinite(m) && m > 0 ? Math.max(10, Math.min(240, m)) : 50
+  return min * 60
+}
+
+function localDayKey() {
+  const d = new Date()
+  return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate()
+}
+
+function stepDuty(dtSec) {
+  if (cfg.remind === false) return
+  const k = localDayKey()
+  if (duty.day !== k) { duty.day = k; duty.sec = 0; duty.fired = 0 }
+  // 只算「真在班上」的时间：峰时、没睡着、面板没开（面板前你本来就在看数据）
+  if (!shift.peak || curState === 'sleep' || bubbleOpen) return
+  duty.sec += dtSec
+  if (duty.sec < dutyEverySec()) return
+  if (duty.fired >= DUTY_MAX_PER_DAY) { duty.sec = dutyEverySec(); return }   // 到顶就停住，别再攒
+  duty.sec = 0
+  duty.fired += 1
+  fireDuty()
+}
+
+function fireDuty() {
+  // 坐着就真的站起来伸一下；其它姿势也切到伸展，动作对得上这句话
+  enterState('stretch', false)
+  showSpeech(pick(pool('dutyRest')), '')
+  sound.wake()
+}
+
+/** 每天 22 点的小结。forceHour 只给自检用，正常调用不传。 */
+function maybeSummary(forceHour) {
+  if (cfg.remind === false) return
+  const hour = forceHour == null ? new Date().getHours() : forceHour
+  if (hour !== 22) return
+  const k = localDayKey()
+  if (summaryDay === k) return
+  if (bubbleOpen) return            // 面板开着别插嘴，下一分钟再看
+  const s = lastSnapshot
+  if (!s) return
+  const spend = Number(s.todayUsage)
+  if (!isFinite(spend)) return
+  summaryDay = k
+  try { localStorage.setItem('summaryDay', k) } catch { /* 忽略 */ }
+  const budget = Number(s.dailyBudget) || 0
+  const pct = budget > 0 ? Math.round((spend / budget) * 100) : 0
+  const save = Number(s.peakSaving) || 0
+  let line = tplText(pick(pool('summary')), { today: money(spend), pct })
+  if (save > 0.005) line += '（峰时那部分挪到谷时能省 ' + money(save) + '）'
+  showSpeech(line, pct > 100 ? 'warn' : '')
+}
+
 /** 每个姿势头顶的高度不一样：躺/趴的时候头在下面，胶囊得跟着降，否则飘在半空 */
 const BAR_BOTTOM = { stand: 240, work: 240, stretch: 252, lift: 250, prone: 152, supine: 152, sleep: 152, crawl: 156 }
 
@@ -1130,7 +1220,7 @@ function nextOptions(state) {
 //   annoy 烦躁：摸太快、摸不该摸的地方会涨，约 4 秒消 1 点
 //   bore  无聊：没人理会慢慢涨
 // 情绪决定：说什么话、想不想动、被拎起来挣不挣扎。
-const mood = { pet: 0, annoy: 0, bore: 0, lastPetAt: 0, liftedAt: 0, struggled: false }
+const mood = { pet: 0, annoy: 0, bore: 0, pats: 0, lastPetAt: 0, liftedAt: 0, struggled: false }
 let curMood = 'calm'
 
 const MOOD_BORE_MAX = 22      // 无聊值的上限。以前没有上限：挂着不理会，它一分钟长 0.09，
@@ -1183,6 +1273,39 @@ function touchMood(zone) {
   saveMoodSoon()
 }
 
+// ── 亲密度等级（养成那条线）──────────────────────────────
+// 摸头次数只增不减；每 15 下升一级，封顶 9 级。
+// 它跟 mood.pet 不是一回事：pet 是「此刻多开心」，会随时间衰减；
+// 这个是「你一共摸过它多少下」，睡一觉也不会归零 —— 那才是养成。
+const PAT_PER_LEVEL = 15
+const MAX_LEVEL = 9
+
+function petLevel() {
+  return Math.max(1, Math.min(MAX_LEVEL, 1 + Math.floor((mood.pats || 0) / PAT_PER_LEVEL)))
+}
+
+function refreshLevelTag() {
+  if (!lvTag) return
+  lvTag.textContent = mood.pats > 0 ? 'Lv.' + petLevel() : ''
+  lvTag.title = '摸过 ' + (mood.pats || 0) + ' 下 · 每 ' + PAT_PER_LEVEL + ' 下升一级（最高 ' + MAX_LEVEL + '）'
+}
+
+/** 摸到一下头：计数，顺便看有没有升级 */
+function notePat() {
+  const before = petLevel()
+  mood.pats = (mood.pats || 0) + 1
+  const after = petLevel()
+  refreshLevelTag()
+  if (after > before) {
+    playAccent('joy')
+    spawnHearts(9)
+    spawnBubbles(6)
+    sound.happy()
+    showSpeech(tplText(pick(pool('levelUp')), { lv: after }), 'love')
+  }
+  saveMoodSoon()
+}
+
 /**
  * 关掉再打开还认得你。
  * 存档只存三个量 + 时间戳，读回来先按「离开多久」打折：
@@ -1208,6 +1331,9 @@ async function loadMood() {
     mood.pet = m.pet
     mood.annoy = m.annoy
     mood.bore = m.bore
+    // 摸头总数不衰减：等级是「你陪了它多久」，不是「它现在多高兴」
+    mood.pats = Math.max(0, Math.floor(Number(saved.pats) || 0))
+    refreshLevelTag()
     evalMood()
   } catch { /* 读不到就当第一次见 */ }
 }
@@ -1219,7 +1345,7 @@ function saveMoodSoon() {
   moodSaveTimer = setTimeout(() => {
     moodSaveTimer = null
     try {
-      window.pet.saveMood({ pet: mood.pet, annoy: mood.annoy, bore: mood.bore })
+      window.pet.saveMood({ pet: mood.pet, annoy: mood.annoy, bore: mood.bore, pats: mood.pats })
     } catch { /* 忽略 */ }
   }, 2000)
 }
@@ -1657,6 +1783,8 @@ function frameStep(now) {
     barAcc = 0
     tickHourReport()
     paintWorkBar(false)
+    // 按固定步长累计在岗时间（不是 dt 累加）：机器卡一下也不至于把「坐了一小时」算错
+    stepDuty(0.25)
   }
 
   // 情绪慢慢淡下去，顺便决定这会儿是什么心情
@@ -2063,9 +2191,11 @@ function render(data) {
       : ''
   }
 
-  // 不是 DSH 登录态、也还没填 key → 露出 Key 输入行（别人拿到程序的第一道坎）
+  // 不是 DSH 登录态、也还没填 key → 露出 Key 输入行（别人拿到程序的第一道坎）。
+  // 用户自己点了「填 Key」时用 keyForce 顶住，别让下一次数据刷新把它又藏回去。
   const needKey = data.profileKind === 'dsh' && !data.hasApiKey && data.source !== 'account'
-  keyRow.classList.toggle('hidden', !needKey)
+  keyRow.classList.toggle('hidden', !(needKey || keyForce))
+  refreshAiUi()
 
   let tip = ''
   let tipWarn = false
@@ -2145,6 +2275,7 @@ function renderDetail(data) {
     elModelList.appendChild(note)
     elEventList.innerHTML = ''
     elWeek.innerHTML = ''
+    if (peakNote) peakNote.classList.add('hidden')
     elDetailFoot.textContent = footerText(data)
     return
   }
@@ -2221,6 +2352,18 @@ function renderDetail(data) {
     label.textContent = d.label
     col.append(bar, label)
     elWeek.appendChild(col)
+  }
+
+  // 峰时溢价：账本里每条都带 ts，按它反推当时是峰还是谷。
+  // 峰价正好是谷价的两倍，所以「挪到谷时」能省的就是它的一半 —— 算出来的，不是估的。
+  if (peakNote) {
+    const peakCost = Number(data.peakCost) || 0
+    if (peakCost > 0.0005) {
+      peakNote.textContent = '今天有 ' + money(peakCost) + ' 花在高峰时段 —— 同样用量放到谷时只要一半，能省 ' + money(peakCost / 2)
+      peakNote.classList.remove('hidden')
+    } else {
+      peakNote.classList.add('hidden')
+    }
   }
 
   const total = week.reduce((s, d) => s + d.cost, 0)
@@ -2463,6 +2606,8 @@ async function saveApiKey() {
   }
   cfg = await window.pet.setConfig({ apiKey: v })
   apiKeyInput.value = ''
+  keyForce = false
+  refreshAiUi()
   const fresh = await window.pet.refreshData()
   render(fresh)
   sound.click()
@@ -2472,6 +2617,62 @@ async function saveApiKey() {
 document.getElementById('apiKeyOk').addEventListener('click', saveApiKey)
 apiKeyInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); saveApiKey() }
+})
+
+// ── 智能入口（填 Key / 让它说话）─────────────────────────
+// 以前这一行只在「没登录 DSH」时才出现，结果想开模型的人根本找不到；
+// 现在常驻一行，点「填 Key」才展开输入框，不展开时只占一行高度。
+let keyForce = false
+
+function refreshAiUi() {
+  if (!aiBadge) return
+  const on = !!cfg.ai
+  aiBadge.textContent = on ? '开 · 每句花钱' : '关 · 不花钱'
+  aiBadge.classList.toggle('on', on)
+  btnAi.textContent = on ? '停掉' : '让它说话'
+  btnAi.classList.toggle('solid', on)
+  if (aiHint) {
+    aiHint.textContent = cfg.apiKey
+      ? 'Key 已存。开了「让它说话」以后，台词由模型按余额 / 时段 / 心情现编；每天上限 '
+        + (cfg.aiDailyLimit || 200) + ' 句，面板底下会摊出它自己花了多少。'
+      : '还没填 Key。填了之后可以开「让它说话」，也能直连查余额（不必登录 DSH）。'
+  }
+}
+
+function openAiBox() {
+  keyForce = true
+  aiBox.classList.remove('hidden')
+  keyRow.classList.remove('hidden')
+  refreshAiUi()
+  relayout()
+  try { apiKeyInput.focus() } catch { /* 忽略 */ }
+}
+
+document.getElementById('btnAiKey').addEventListener('click', () => {
+  // 再点一次收起：不展开的时候这一块一行高度都不占
+  if (!aiBox.classList.contains('hidden') && keyForce) {
+    keyForce = false
+    aiBox.classList.add('hidden')
+    relayout()
+    return
+  }
+  openAiBox()
+  sound.click()
+})
+
+btnAi.addEventListener('click', async () => {
+  if (!cfg.ai && !cfg.apiKey) {
+    openAiBox()
+    aiHint.textContent = '要先填一个 DeepSeek API Key 才能开（每句台词是一次调用，会花钱）。'
+    return
+  }
+  try {
+    cfg = await window.pet.setConfig({ ai: !cfg.ai })
+    refreshAiUi()
+    relayout()
+    sound.click()
+    showSpeech(cfg.ai ? '好，我开始自己组织语言' : '成，我闭嘴，回到本地台词')
+  } catch { /* 存不上就保持原样，不假装开了 */ }
 })
 
 segEffort.addEventListener('click', async (e) => {
@@ -2789,6 +2990,7 @@ whaleWrap.addEventListener('mousedown', (e) => {
     // 摸太多或已经烦了 → 摆手躲开（还会去看你的手在哪）。
     react(() => {
       const now = Date.now()
+      notePat()                     // 摸到就算一下：亲密度只跟「摸过多少」有关
       patStreak = now - lastPatAt < 2600 ? patStreak + 1 : 1
       lastPatAt = now
       if (curMood === 'annoyed' || patStreak >= 5) {
@@ -3273,8 +3475,12 @@ async function boot() {
 
   // 无聊是「没人理」攒出来的，不摸它也会变，所以定时落盘一次
   setInterval(() => {
-    try { window.pet.saveMood({ pet: mood.pet, annoy: mood.annoy, bore: mood.bore }) } catch { /* 忽略 */ }
+    try { window.pet.saveMood({ pet: mood.pet, annoy: mood.annoy, bore: mood.bore, pats: mood.pats }) } catch { /* 忽略 */ }
   }, 20000)
+
+  // 22 点小结：每分钟看一眼（坐久提醒走帧循环累计，不需要定时器）
+  setInterval(() => maybeSummary(), 60000)
+  setTimeout(() => maybeSummary(), 4000)
 
   // 拿了昨天/今天已经用掉多少 AI 额度（关着就是 0）
   window.pet.aiState().then((s) => {
@@ -3331,7 +3537,7 @@ window.__petSetState = (name) => { enterState(name, false); return curState }
 // 部位判定：自检要确认「头顶 / 脸 / 手 / 脚」真的分开，而不是只有头和非头
 window.__petZone = (x, y) => hitZone(x, y)
 // 情绪：自检要看得到 pet / annoy / bore 三个量在动
-window.__petMood = () => ({ mood: curMood, pet: mood.pet, annoy: mood.annoy, bore: mood.bore, struggled: mood.struggled })
+window.__petMood = () => ({ mood: curMood, pet: mood.pet, annoy: mood.annoy, bore: mood.bore, pats: mood.pats, level: petLevel(), struggled: mood.struggled })
 window.__petLastAccent = () => ({ name: lastAccent.name, at: lastAccent.at })
 // 视线：自检要确认「鼠标在右边 → 它往右转」，以及姿态安全阀有没有生效
 window.__petGaze = () => ({ gazeX, gazeY, ry: P.ry, rx: P.rx, cursor: cursorPt, clamps: poseClampCount })
@@ -3394,6 +3600,33 @@ window.__petShift = (minsElapsed, minsLeft) => {
 }
 // 自检用：手动触发一次「整点报时」（不用真的等到 18:00）
 window.__petBarReport = () => { barReport(); return window.__petWork() }
+// 自检用：在岗计时 / 每日小结 / 亲密度 —— 都是「得等一小时」的东西，必须能注入
+window.__petDutyState = () => ({ sec: Math.round(duty.sec), fired: duty.fired, day: duty.day, every: dutyEverySec(), max: DUTY_MAX_PER_DAY })
+window.__petDutyTick = (sec) => { stepDuty(Number(sec) || 0); return window.__petDutyState() }
+window.__petDutyReset = () => { duty.sec = 0; duty.fired = 0; duty.day = ''; return window.__petDutyState() }
+window.__petSummary = (hour, reset, snap) => {
+  if (reset) summaryDay = ''
+  const saved = lastSnapshot
+  if (snap) lastSnapshot = { ...(saved || {}), ...snap }
+  const before = summaryDay
+  maybeSummary(hour == null ? 22 : hour)
+  lastSnapshot = saved
+  return { day: summaryDay, spoke: summaryDay !== before, speech: !speech.classList.contains('hidden') ? speech.textContent : null }
+}
+window.__petPats = (n) => {
+  mood.pats = Math.max(0, Number(n) || 0)
+  refreshLevelTag()
+  return { pats: mood.pats, level: petLevel(), tag: lvTag ? lvTag.textContent : '' }
+}
+window.__petNotePat = () => { notePat(); return { pats: mood.pats, level: petLevel(), tag: lvTag ? lvTag.textContent : '' } }
+window.__petAi = () => ({
+  ai: !!cfg.ai,
+  hasKey: !!cfg.apiKey,
+  badge: aiBadge ? aiBadge.textContent : '',
+  box: aiBox ? !aiBox.classList.contains('hidden') : false,
+  keyRow: keyRow ? !keyRow.classList.contains('hidden') : false,
+  hint: aiHint ? aiHint.textContent : ''
+})
 // 自检用：把报时窗口直接关掉，验「平时它是收着的」
 window.__petBarHide = () => { barShowUntil = 0; paintWorkBar(true); return window.__petWork() }
 // 自检用：直接把「光标在哪」钉死，验证左右转头方向对不对（不用真的动你的鼠标）
@@ -3443,7 +3676,7 @@ window.__petMoodSet = (m) => {
   mood.bore = Number(m && m.bore) || 0
   evalMood()
   // 调试口要能立刻落盘（自检等着读回来），不走 saveMoodSoon 那 2 秒缓冲
-  try { window.pet.saveMood({ pet: mood.pet, annoy: mood.annoy, bore: mood.bore }) } catch { /* 忽略 */ }
+  try { window.pet.saveMood({ pet: mood.pet, annoy: mood.annoy, bore: mood.bore, pats: mood.pats }) } catch { /* 忽略 */ }
   return { ...window.__petMood() }
 }
 window.__petMoodDecay = (saved) => decayOffline(saved)
@@ -3559,6 +3792,7 @@ window.pet.onConfig((next) => {
   const agentsChanged = JSON.stringify(next.profiles || []) !== JSON.stringify(cfg.profiles || []) ||
     next.activeProfile !== cfg.activeProfile
   cfg = next
+  refreshAiUi()                              // 托盘里改了「让它说话」，面板上的徽标要跟上
   if (langChanged) applyLang()              // 台词语言换了，下一句就用新语言
   if (agentsChanged) syncAgentUI()          // 托盘/另一处改了 Agent 列表也要跟上
   applyScale(next.scale)
