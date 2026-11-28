@@ -367,8 +367,16 @@ function useSprite(clip, idx, noFade) {
 }
 
 /** 切姿势：有对应帧组就用，没有（比如 stretch）回落 stand */
+/** 侧身帧优先：正在走动时放侧身走路那组（自带朝向，翻面不会压扁）；
+ *  停住就换回原地爬的帧。老皮套没有 walk 帧时一律回落 crawl / stand。 */
+function clipForState(name) {
+  if (name === 'crawl' && walking && skinClips.walk) return 'walk'
+  return name
+}
+
 function setClip(name) {
-  const next = skinClips[name] ? name : 'stand'
+  const want = clipForState(name)
+  const next = skinClips[want] ? want : 'stand'
   if (next === curClipName && skinClips[next]) return
   curClipName = next
   clipFrame = 0
@@ -591,29 +599,106 @@ function hhmm(ts) {
 }
 
 // ── 台词（本地文本，不联网、不耗 token）────────────────
-const LINES = {
-  hello: [
-    '我在呢，余额 {bal}',
-    '今天花了 {today}',
-    '谷价时段，跑重活正划算',
-    '点左下角那个小胶囊看明细',
-    '有事就喊我，我一直在'
-  ],
-  low: [
-    '余额只剩 {bal} 了，跑重活前先充点',
-    '唔…钱不多了，要不要充一点'
-  ],
-  happy: ['嘿嘿', '开心～', '再来一下', '好玩'],
-  pat: ['唔…被摸头了', '谢谢，舒服', '好痒啦'],
-  lazy: ['有点困…', '发会儿呆', '嗯…'],
-  peak: ['现在高峰价，不急就等会儿'],
-  roll: ['滚一圈！', '转晕了…', '看我打滚']
+// 三套语言，互动台词全在这里：改文案不用碰任何逻辑。
+// state.* 是「换姿势时给一句理由」，其余是互动反应。
+const I18N = {
+  zh: {
+    hello: ['我在呢，余额 {bal}', '今天花了 {today}', '谷价时段，跑重活正划算', '点左下角那个小胶囊看明细', '有事就喊我，我一直在'],
+    low: ['余额只剩 {bal} 了，跑重活前先充点', '唔…钱不多了，要不要充一点'],
+    happy: ['嘿嘿', '开心～', '再来一下', '好玩'],
+    pat: ['唔…被摸头了', '谢谢，舒服', '好痒啦'],
+    patFace: ['别捏脸…', '脸要变形了啦', '呀，别掐'],
+    patHand: ['手不能乱抓的', '喂，抓我手干嘛', '放开啦'],
+    patFoot: ['呀！痒！', '别碰脚…', '那里不行'],
+    annoyed: ['再摸就翻脸了', '烦不烦呀', '我生气了', '不理你了…才怪'],
+    bored: ['好无聊…', '你都不看我一眼', '要不我爬两圈？'],
+    sleepy: ['好困…', '这个点还不睡？', '我先眯一会儿'],
+    struggle: ['放我下来！', '喂喂喂——', '悬空好晕', '再不放我就挣扎了'],
+    lazy: ['有点困…', '发会儿呆', '嗯…'],
+    peak: ['现在高峰价，不急就等会儿'],
+    roll: ['滚一圈！', '转晕了…', '看我打滚'],
+    state: {
+      stand: ['站会儿', '起来活动一下', '嗯…还是站着吧', '站在这儿看你'],
+      stretch: ['伸个懒腰…', '坐久了，拉一下', '啊——舒服'],
+      prone: ['累了，趴一下', '地面凉凉的，趴会儿', '不想站了', '趴一下就好'],
+      supine: ['翻个身躺平', '躺一下，就一下', '仰着比较舒服'],
+      sleep: ['我眯一会儿…', '困了，睡一下', 'Zzz…'],
+      crawl: ['无聊，爬两圈', '挪个位置', '到处看看', '活动活动手脚']
+    }
+  },
+  en: {
+    hello: ["I'm here — balance {bal}", 'Spent {today} today', 'Off-peak now, good time for heavy jobs', 'Tap the little pill at bottom-left for details', "Call me anytime, I'm not going anywhere"],
+    low: ['Only {bal} left — top up before the heavy stuff', "Hmm… running low. Top up?"],
+    happy: ['Hehe', 'Yay~', 'Again!', 'Fun'],
+    pat: ['Mm… head pats', 'Thanks, that feels good', 'That tickles'],
+    patFace: ["Don't squish my face…", 'My face is deforming!', 'Eek, stop pinching'],
+    patHand: ["Hands aren't for grabbing", 'Hey, why my hand?', 'Let go~'],
+    patFoot: ['Eek! Ticklish!', "Don't touch my feet…", 'Not there!'],
+    annoyed: ["Touch me again and I'm done", "You're annoying", "I'm mad now", "Not talking to you… kidding"],
+    bored: ['So bored…', "You haven't looked at me once", 'Should I crawl around?'],
+    sleepy: ['So sleepy…', "You're still up?", 'Let me nap a bit'],
+    struggle: ['Put me down!', 'Hey hey hey—', 'Dangling makes me dizzy', 'I will struggle!'],
+    lazy: ['A bit sleepy…', 'Spacing out', 'Mm…'],
+    peak: ['Peak pricing now — wait if you can'],
+    roll: ['Roll!', 'Dizzy…', 'Watch me tumble'],
+    state: {
+      stand: ['Standing a bit', 'Stretch my legs', 'Mm… standing is fine', 'Watching you from here'],
+      stretch: ['Big stretch…', 'Sat too long, gotta stretch', 'Aah— nice'],
+      prone: ['Tired, lying down', "Floor's cool, staying here", "Don't wanna stand", 'Just a short rest'],
+      supine: ['Flopping onto my back', 'Just lying down, briefly', 'Back feels better'],
+      sleep: ['Napping a bit…', 'Sleepy, sleeping', 'Zzz…'],
+      crawl: ['Bored, doing laps', 'Moving elsewhere', 'Looking around', 'Stretching my limbs']
+    }
+  },
+  ja: {
+    hello: ['いるよ、残高 {bal}', '今日は {today} 使った', '今はオフピーク、重い作業に向いてる', '左下の小さいカプセルで明細が見られる', '呼んでくれればいつでも'],
+    low: ['残高 {bal} しかない、重い作業の前にチャージして', 'うーん…お金少ないね、チャージする？'],
+    happy: ['えへへ', 'うれしい〜', 'もっかい', '楽しい'],
+    pat: ['ん…頭なでられた', 'ありがと、気持ちいい', 'くすぐったい'],
+    patFace: ['顔つねらないで…', '顔が変形しちゃう', 'やめてよ'],
+    patHand: ['手は勝手に掴んじゃだめ', 'ねえ、なんで手を', '離して〜'],
+    patFoot: ['ひゃっ！くすぐったい！', '足はだめ…', 'そこはダメ'],
+    annoyed: ['もう触ったら怒るよ', 'しつこいなあ', '怒った', '無視する…なんてね'],
+    bored: ['ひま…', '全然見てくれない', 'ちょっと歩いてこようかな'],
+    sleepy: ['ねむい…', 'こんな時間まで起きてるの？', 'ちょっと寝るね'],
+    struggle: ['おろして！', 'ちょっとちょっと—', '宙づりは酔う', '暴れるよ！'],
+    lazy: ['ちょっと眠い…', 'ぼーっとしてる', 'ん…'],
+    peak: ['今はピーク価格、急ぎじゃなければ待って'],
+    roll: ['ころん！', '目が回る…', '見て、転がるよ'],
+    state: {
+      stand: ['ちょっと立ってる', '体を動かそう', 'ん…やっぱり立つ', 'ここから見てるね'],
+      stretch: ['のびーっ…', '座りすぎ、伸ばさなきゃ', 'あー、気持ちいい'],
+      prone: ['疲れた、うつぶせ', '床がひんやり、ここにいる', '立ちたくない', 'ちょっとだけ'],
+      supine: ['ごろっと仰向け', 'ちょっとだけ寝転ぶ', '仰向けが楽'],
+      sleep: ['ちょっとお昼寝…', '眠い、寝るね', 'Zzz…'],
+      crawl: ['ひま、ちょっと歩く', '場所を変えよう', 'あたりを見てくる', '手足を動かす']
+    }
+  }
+}
+
+/** 语言：配置里固定 zh/en/ja，'auto' 时跟系统语言 */
+let curLang = 'zh'
+function langNow() {
+  const want = (cfg && cfg.lang) || 'auto'
+  if (want === 'zh' || want === 'en' || want === 'ja') return want
+  const l = String(navigator.language || 'zh').toLowerCase()
+  if (l.startsWith('ja')) return 'ja'
+  if (l.startsWith('en')) return 'en'
+  return 'zh'
+}
+function applyLang() {
+  curLang = langNow()
+}
+/** 取当前语言的某组台词；缺了某条就回落中文，永远不空 */
+function pool(kind) {
+  const t = I18N[curLang] || I18N.zh
+  return (t && t[kind]) || I18N.zh[kind] || []
 }
 
 let lastSayAt = 0
-function pick(arr) { return arr[Math.floor(Math.random() * arr.length)] }
+function pick(arr) { return arr.length ? arr[Math.floor(Math.random() * arr.length)] : '' }
 function fill(line) {
-  return line
+  return String(line || '')
     .replace('{bal}', money(lastSnapshot && lastSnapshot.balance))
     .replace('{today}', money(lastSnapshot && lastSnapshot.todayUsage))
 }
@@ -629,12 +714,53 @@ function showSpeech(text, kind) {
   lastSayAt = Date.now()
 }
 
-function say(kind) {
+// 开了「让它说话」之后，它自己花掉的钱（跨天由主进程清零）
+let aiSpent = 0
+let aiCalls = 0
+
+async function say(kind) {
   if (!cfg.say) return
   if (Date.now() - lastSayAt < 8000) return
-  const pool = LINES[kind]
-  if (!pool) return
-  showSpeech(fill(pick(pool)), kind === 'low' || kind === 'peak' ? 'warn' : kind === 'pat' || kind === 'happy' ? 'love' : '')
+
+  // 开了模型就交给它说，说不了（没 key / 超上限 / 断网）立刻退回本地台词
+  if (cfg.ai) {
+    try {
+      const r = await window.pet.aiSay({
+        scene: kind,
+        ctx: {
+          balance: lastSnapshot && lastSnapshot.balance,
+          todayUsage: lastSnapshot && lastSnapshot.todayUsage,
+          dailyBudget: lastSnapshot && lastSnapshot.dailyBudget,
+          peak: !!(lastSnapshot && lastSnapshot.peak),
+          mood: curMood,
+          lang: curLang,
+          event: kind
+        }
+      })
+      if (r && r.ok && r.text) {
+        aiSpent = r.spent || aiSpent
+        aiCalls = r.calls || aiCalls
+        showSpeech(r.text, '')
+        refreshTip()
+        return
+      }
+      if (r && r.spent != null) aiSpent = r.spent
+    } catch { /* 静默退回本地台词 */ }
+  }
+
+  const arr = pool(kind)
+  if (!arr.length) return
+  showSpeech(fill(pick(arr)), kind === 'low' || kind === 'peak' || kind === 'annoyed' ? 'warn'
+    : kind === 'pat' || kind === 'happy' || kind === 'patFace' || kind === 'patHand' || kind === 'patFoot' ? 'love' : '')
+}
+
+/** 面板底部那行小字：AI 开着的时候把「它自己花了多少」摊开给你看 */
+function refreshTip() {
+  const el = document.getElementById('tip')
+  if (!el) return
+  if (!cfg.ai) { el.textContent = ''; return }
+  el.textContent = '台词由模型生成 · 今天 ' + aiCalls + ' 句 · 它自己花了 ¥' + aiSpent.toFixed(4)
+  el.classList.remove('hidden')
 }
 
 // ── 动作引擎：弹簧 + 参数时间轴 ──────────────────────────
@@ -687,7 +813,7 @@ function basePose(name) {
 }
 
 // 当前值 / 速度 / 目标
-const P = { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, spin: 0, shiftX: 0 }
+const P = { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, spin: 0, shiftX: 0, rx: 0, ry: 0 }
 const V = { lean: 0, sink: 0, sqX: 0, sqY: 0, bend: 0, spin: 0, shiftX: 0 }
 const T = { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, spin: 0, shiftX: 0 }
 
@@ -712,26 +838,85 @@ let liftY = 0         // 当前离地高度（正=抬起，画面上用 -liftY �
 let liftV = 0
 let dragVX = 0        // 水平拖动速度（px/帧），用来驱动摆荡
 let crawlDir = 1      // 爬行方向：1 向右 / -1 向左（角色跟着翻面）
-let dirX = 1          // 平滑后的朝向，避免瞬间翻面闪一下
+let dirX = 1          // 当前朝向（瞬时切换，不做插值）
+let walking = false   // 此刻是不是真的在桌面上移动（决定放走路帧还是原地爬帧）
 
 // 每个状态：停留多久（秒区间）、下一步可能去哪（带权重）
+// 2026-11-28 提高活跃度：站着的时间压短、爬行的权重抬上去，
+// 让它「每隔十几秒就真的在桌面上挪一段」，而不是一直站着发呆。
 const BEHAVIOR = {
-  stand:   { dwell: [7, 16],   next: [['prone', 3], ['crawl', 4], ['stretch', 2], ['supine', 1], ['stand', 2]] },
-  stretch: { dwell: [2.1, 2.9], next: [['stand', 4], ['prone', 2]] },
-  prone:   { dwell: [10, 22],  next: [['sleep', 4], ['stand', 3], ['crawl', 2]] },
+  stand:   { dwell: [5, 11],   next: [['crawl', 7], ['prone', 3], ['stretch', 2], ['supine', 1], ['stand', 1]] },
+  stretch: { dwell: [2.1, 2.9], next: [['stand', 4], ['crawl', 3], ['prone', 2]] },
+  prone:   { dwell: [8, 16],   next: [['sleep', 4], ['crawl', 3], ['stand', 3]] },
   supine:  { dwell: [8, 16],   next: [['sleep', 3], ['stand', 3], ['prone', 2]] },
   sleep:   { dwell: [45, 110], next: [['prone', 2], ['stand', 5]] },
-  crawl:   { dwell: [5, 9],    next: [['stand', 3], ['prone', 2], ['crawl', 1]] }
+  crawl:   { dwell: [7, 12],   next: [['stand', 3], ['crawl', 3], ['prone', 2]] }
 }
 
-// 换姿势时说的话：把「为什么换」讲出来，人才觉得它是活的
-const STATE_LINES = {
-  stand:   ['站会儿', '起来活动一下', '嗯…还是站着吧', '站在这儿看你'],
-  stretch: ['伸个懒腰…', '坐久了，拉一下', '啊——舒服'],
-  prone:   ['累了，趴一下', '地面凉凉的，趴会儿', '不想站了', '趴一下就好'],
-  supine:  ['翻个身躺平', '躺一下，就一下', '仰着比较舒服'],
-  sleep:   ['我眯一会儿…', '困了，睡一下', 'Zzz…'],
-  crawl:   ['无聊，爬两圈', '挪个位置', '到处看看', '活动活动手脚']
+// 换姿势时说的话已迁到 I18N.*.state（三套语言），这里不再单列
+
+// ── 情绪 ────────────────────────────────────────────────
+// 不是随机换一张脸，而是几个会累积、会自己衰减的量：
+//   pet   亲密度：摸对了地方会涨，久了慢慢消
+//   annoy 烦躁：摸太快、摸不该摸的地方会涨，约 4 秒消 1 点
+//   bore  无聊：没人理会慢慢涨
+// 情绪决定：说什么话、想不想动、被拎起来挣不挣扎。
+const mood = { pet: 0, annoy: 0, bore: 0, lastPetAt: 0, liftedAt: 0, struggled: false }
+let curMood = 'calm'
+
+function decayMood(dt) {
+  mood.annoy = Math.max(0, mood.annoy - dt * 0.22)
+  mood.pet = Math.max(0, mood.pet - dt * 0.05)
+  const idleSec = (Date.now() - lastInteractAt) / 1000
+  if (idleSec > 90) mood.bore += dt * 0.03
+  else mood.bore = Math.max(0, mood.bore - dt * 0.06)
+}
+
+function evalMood() {
+  const h = new Date().getHours()
+  let next = 'calm'
+  if (mood.annoy >= 5) next = 'annoyed'
+  else if (mood.pet >= 6) next = 'happy'
+  else if (h >= 1 && h < 6) next = 'sleepy'
+  else if (mood.bore >= 16) next = 'bored'
+  if (next !== curMood) {
+    const wasAnnoyed = curMood === 'annoyed'
+    curMood = next
+    // 从「不烦」变成「烦」的那一刻说一句，别每帧都念叨
+    if (next === 'annoyed' && !wasAnnoyed && !bubbleOpen) say('annoyed')
+  }
+  return curMood
+}
+
+/** 摸一下的后果：记在情绪上，反应由调用方决定 */
+function touchMood(zone) {
+  const now = Date.now()
+  const gap = now - mood.lastPetAt
+  mood.lastPetAt = now
+  if (zone === 'head') {
+    mood.pet += gap < 700 ? 0.6 : 1.4      // 连着猛摸，收益递减
+    mood.annoy = Math.max(0, mood.annoy - 1.2)
+  } else if (zone === 'face') {
+    mood.pet += 0.4
+    mood.annoy += gap < 1200 ? 2.2 : 0.8
+  } else if (zone === 'hand' || zone === 'foot') {
+    mood.annoy += gap < 1500 ? 2.6 : 1.4
+  } else {
+    mood.pet += 0.5
+  }
+}
+
+/** 情绪影响「想不想动」：烦了就不爱搭理，无聊了就多爬 */
+function moodBiasedNext(name) {
+  if (curMood === 'annoyed') {
+    if (name === 'crawl' && Math.random() < 0.6) return 'prone'
+    if (name === 'stretch' && Math.random() < 0.5) return 'prone'
+  } else if (curMood === 'bored') {
+    if (name === 'prone' && Math.random() < 0.45) return 'crawl'
+  } else if (curMood === 'sleepy') {
+    if (name === 'crawl' && Math.random() < 0.5) return 'prone'
+  }
+  return name
 }
 
 let curState = null
@@ -759,11 +944,14 @@ function scheduleNext() {
     // 面板开着、或者刚被摸过，就先安分待着，别在你看数据的时候满地爬
     if (bubbleOpen || Date.now() - lastInteractAt < 2500) { scheduleNext(); return }
     let next = weightedNext(b.next)
-    // 余额见底的时候没什么精神：少爬少伸懒腰，多趴多睡
+    // 余额见底时确实会蔫，但「爬」是它跟人的主要互动，压太狠就变成一块石头了。
+    // 所以只压伸懒腰，爬行不动（原来是 60% 概率把 crawl 也改成 prone）。
     const low = lastSnapshot && typeof lastSnapshot.balance === 'number' &&
       typeof lastSnapshot.lowBalanceWarn === 'number' &&
       lastSnapshot.balance <= lastSnapshot.lowBalanceWarn
-    if (low && (next === 'crawl' || next === 'stretch') && Math.random() < 0.6) next = 'prone'
+    if (low && next === 'stretch' && Math.random() < 0.5) next = 'prone'
+    // 情绪层再压一道：烦了不爱动，无聊了就想爬
+    next = moodBiasedNext(next)
     // 在屏幕上走太远会跑出视野，隔一段时间自己走回来
     enterState(next, true)
   }, (lo + Math.random() * (hi - lo)) * 1000)
@@ -787,11 +975,16 @@ function enterState(name, withLine) {
   if (name === 'crawl') {
     const dir = Math.random() < 0.5 ? -1 : 1
     crawlDir = dir
-    // 走动时长要盖住整个 crawl 停留期（5~9 秒），否则走两秒就停下「站着爬」，
+    // 走动时长要盖住整个 crawl 停留期（7~12 秒），否则走一半就停下「站着爬」，
     // 看起来像卡住了 —— 这也是之前「没看到它爬」的一半原因。
-    if (cfg.roam !== false && !bubbleOpen) window.pet.walk(dir, 5200 + Math.random() * 2200)
+    walking = false
+    if (cfg.roam !== false && !bubbleOpen) {
+      walking = true
+      window.pet.walk(dir, 7200 + Math.random() * 4200)
+    }
     sound.crawl()
   } else if (from === 'crawl') {
+    walking = false
     window.pet.walkStop()
   }
 
@@ -803,7 +996,8 @@ function enterState(name, withLine) {
 
   if (withLine && from !== name && cfg.say) {
     lastSayAt = 0                     // 换姿势的理由不该被 8 秒节流吞掉
-    showSpeech(pick(STATE_LINES[name] || STATE_LINES.stand))
+    const lines = (pool('state') || {})[name] || (pool('state') || {}).stand || []
+    if (lines.length) showSpeech(fill(pick(lines)))
   }
   scheduleNext()
 }
@@ -937,6 +1131,10 @@ function tick(now) {
   dt = Math.min(dt, 0.05)
   clock += dt
 
+  // 情绪慢慢淡下去，顺便决定这会儿是什么心情
+  decayMood(dt)
+  evalMood()
+
   // ① 基准目标 = 当前姿势（真帧姿势用中性参数，别把画好的姿势再压一遍）
   const base = basePose(curState)
   T.lean = base.lean
@@ -995,6 +1193,21 @@ function tick(now) {
 
     dragVX *= 0.86                            // 速度衰减，摆动才会自己收回中线
     if (lifting) {
+      // 被拎着悬空太久会挣扎：先抗议一句，然后开始乱蹬、越挣越烦
+      if (liftY > 7) {
+        if (!mood.liftedAt) mood.liftedAt = Date.now()
+        const held = Date.now() - mood.liftedAt
+        if (held > 1100 && !mood.struggled) {
+          mood.struggled = true
+          mood.annoy += 3
+          spawnBubbles(5)
+          showSpeech(fill(pick(pool('struggle'))), 'warn')
+        }
+        if (held > 1100) {
+          dragVX += (Math.random() - 0.5) * 2.4
+          V.lean += (Math.random() - 0.5) * 1.8
+        }
+      }
       T.sink -= liftY                        // 抬起来 → 向上（canvas 里 y 向下）
       T.sqY += 0.055 * (liftY / 13)          // 被拎着拉长
       T.sqX -= 0.032 * (liftY / 13)
@@ -1005,6 +1218,10 @@ function tick(now) {
       T.sink -= liftY
       T.sqY += 0.05 * (liftY / 13)
       T.sqX -= 0.03 * (liftY / 13)
+    } else {
+      // 落地了：挣扎状态清空，下次被拎重新计
+      mood.liftedAt = 0
+      mood.struggled = false
     }
   }
 
@@ -1030,15 +1247,48 @@ function tick(now) {
   // 旋转走直连：弹簧追角度会在结束时「回弹倒转」，看起来像被弹回去
   P.spin = spinTarget
 
+  // ④' 走动 ↔ 停住 时换帧组（侧身走路 ↔ 原地爬）。
+  //     放在这里每帧校正，是因为 enterState 里先 setPose 再改 walking，
+  //     单靠那一次 setClip 会用到上一帧的旧值。
+  if (curState === 'crawl') {
+    const want = clipForState('crawl')
+    if (want !== curClipName && skinClips[want]) setClip('crawl')
+  }
+
   // ⑤ 写姿势层：顺序是「先压、再转、最后落到地面上的位移」
   const s = P
-  // 朝向：爬行时朝行进方向，转身用 ~0.1s 过渡，不是瞬间翻面
-  const dirTarget = curState === 'crawl' ? crawlDir : 1
-  dirX += (dirTarget - dirX) * Math.min(1, dt * 9)
-  if (Math.abs(dirX) < 0.1) dirX = dirX < 0 ? -0.1 : 0.1
+  // 朝向必须「瞬时」切过去。
+  // 原来是把 dirX 从 1 缓动到 -1，中途必然经过 0 —— 横向缩放归零时角色被压成
+  // 一条竖线，这就是「走动时变成一个纸片」的直接原因。改成瞬切 + 一次蹬地压缩，
+  // 把突兀感变成「转身」这个动作本身。
+  const wantDir = curState === 'crawl' ? crawlDir : 1
+  if (wantDir !== dirX) {
+    const turn = wantDir - dirX          // 本次要转多少（±2）
+    dirX = wantDir
+    V.sqY -= 0.9 * Math.abs(turn) / 2    // 蹬地：纵向压一下
+    V.sqX += 0.7 * Math.abs(turn) / 2    // 横向鼓一下
+    V.sink += 3.4                        // 重心落下去
+    V.lean -= wantDir * 3.0              // 顺着转身方向甩一点
+  }
+
+  // 体积感：走动时身体随每一步轻微左右侧转（频率跟切帧对齐）。
+  // 单张正面立绘也会有一点点「转身」的厚度，不再像一张纸在桌面上平移。
+  let ryTarget = 0
+  let rxTarget = 0
+  if (curState === 'crawl') {
+    const hz = ((skinMeta && skinMeta.fps) || 6) / 2
+    const phase = clock * Math.PI * hz
+    ryTarget = Math.sin(phase) * 5.5
+    rxTarget = -2.2 + Math.cos(phase * 2) * 0.9
+  }
+  P.ry += (ryTarget - P.ry) * Math.min(1, dt * 7)
+  P.rx += (rxTarget - P.rx) * Math.min(1, dt * 7)
+
   whalePose.style.transform =
     'translate3d(' + s.shiftX.toFixed(2) + 'px,' + s.sink.toFixed(2) + 'px,0)' +
     ' rotate(' + (s.lean + s.spin).toFixed(2) + 'deg)' +
+    ' rotateY(' + s.ry.toFixed(2) + 'deg)' +
+    ' rotateX(' + s.rx.toFixed(2) + 'deg)' +
     ' scale(' + (s.sqX * dirX).toFixed(4) + ',' + s.sqY.toFixed(4) + ')'
 
   // 影子跟着身体一起变；被拎起来时离地，影子要缩小、变淡
@@ -1120,6 +1370,25 @@ function spawnHearts(n = 4) {
 }
 
 // ── 数据渲染 ────────────────────────────────────────────
+/**
+ * 「今天 / 昨天 / 11-27」。
+ * 上一轮如果不是今天，必须把日期写出来 —— 否则它和「今日已用 ¥0.00」并排放着，
+ * 会被读成「今天花了这 7 分钱」，两行数字自己打自己。
+ */
+function relDay(ts) {
+  const n = Number(ts)
+  if (!n) return ''
+  const d = new Date(n)
+  const now = new Date()
+  const dayStart = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const diff = Math.round((dayStart(now) - dayStart(d)) / 86400000)
+  if (diff <= 0) return '今天'
+  if (diff === 1) return '昨天'
+  const p = (v) => String(v).padStart(2, '0')
+  const sameYear = d.getFullYear() === now.getFullYear()
+  return (sameYear ? '' : d.getFullYear() + '-') + p(d.getMonth() + 1) + '-' + p(d.getDate())
+}
+
 function render(data) {
   lastSnapshot = data
 
@@ -1175,8 +1444,10 @@ function render(data) {
 
   // 上一轮消耗：金额 + token 量，这是建立成本直觉最有用的一条
   if (!isCredit && data.lastTurn) {
+    const when = relDay(data.lastTurn.at)
     elLastTurn.textContent = money4(data.lastTurn.cost)
-    elLastTurnTokens.textContent = humanTokens(data.lastTurn.tokens) + ' tok · ' + data.lastTurn.model
+    elLastTurnTokens.textContent = (when ? when + ' · ' : '') +
+      humanTokens(data.lastTurn.tokens) + ' tok · ' + data.lastTurn.model
   } else {
     elLastTurn.textContent = '—'
     elLastTurnTokens.textContent = ''
@@ -1675,6 +1946,33 @@ let hitCache = false
  * 如果整块 174x240 都算可点，就会出现「点它头上方的空气也能把它拎起来」。
  * 取画布 1x1 像素的 alpha 判定，32ms 节流一次（读回 GPU 有成本）。
  */
+/**
+ * 命中哪个部位。坐标按角色包围盒归一化，跟素材分辨率无关。
+ * 皮套可以在 skin.json 的 touch 里自定义矩形（[x, y, w, h]，都是 0~1），
+ * 没配就按人形比例猜：头顶 / 脸 / 手（两侧）/ 脚 / 身体。
+ */
+function hitZone(x, y) {
+  const r = whaleWrap.getBoundingClientRect()
+  if (!r.width || !r.height) return 'body'
+  const nx = (x - r.left) / r.width
+  const ny = (y - r.top) / r.height
+  const t = skinMeta && skinMeta.touch
+  if (t && typeof t === 'object') {
+    for (const [name, box] of Object.entries(t)) {
+      if (!Array.isArray(box) || box.length < 4) continue
+      if (nx >= box[0] && nx <= box[0] + box[2] && ny >= box[1] && ny <= box[1] + box[3]) return name
+    }
+  }
+  // 没配 touch（或没点中配置框）：按姿势给一套人形估计
+  // 趴/躺/睡的时候整团都贴地，上下比例不能套站姿，一律当身体
+  if (curState !== 'stand' && curState !== 'stretch') return 'body'
+  if (ny < 0.30) return 'head'
+  if (ny < 0.47) return 'face'
+  if (ny > 0.87) return 'foot'
+  if (nx < 0.30 || nx > 0.70) return 'hand'
+  return 'body'
+}
+
 function hitsSprite(x, y) {
   const now = performance.now()
   if (now - hitAt < 32) return hitCache
@@ -1854,8 +2152,7 @@ whaleWrap.addEventListener('mousedown', (e) => {
   startY = e.screenY
   lastX = e.screenX
 
-  const r = whaleWrap.getBoundingClientRect()
-  const onHead = (e.clientY - r.top) / r.height < 0.34
+  const zone = hitZone(e.clientX, e.clientY)
   const wasSleeping = curState === 'sleep'
 
   clearTimeout(holdTimer)
@@ -1865,22 +2162,52 @@ whaleWrap.addEventListener('mousedown', (e) => {
     return
   }
 
-  if (onHead) {
-    // 按住头顶 0.65 秒 → 摸头
+  // 每个部位反应不同。短按就能触发的那几个（脸/手/脚）先记情绪，
+  // 因为「被捏脸」的烦躁应该从按下去那一刻开始算，不该等松手。
+  touchMood(zone)
+
+  const react = (fn, delay) => {
     holdTimer = setTimeout(() => {
       if (!pressing || dragging) return
       holdFired = true
+      fn()
+    }, delay)
+  }
+
+  if (zone === 'head') {
+    // 摸头 = 最正向的互动：爱心 + 气泡 + 音效
+    react(() => {
       playAccent('sway')
       spawnHearts(5)
       spawnBubbles(6)
       sound.happy()
-      showSpeech(fill(pick(LINES.pat)), 'love')
+      say('pat')
     }, 650)
+  } else if (zone === 'face') {
+    // 捏脸：脸会红一下，嘴上抗议
+    react(() => {
+      playAccent('squish')
+      spawnBubbles(4)
+      showSpeech(fill(pick(pool('patFace'))), 'love')
+    }, 400)
+  } else if (zone === 'hand') {
+    // 抓手：把手甩开（往点不到的那一侧甩）
+    react(() => {
+      playAccent('sway')
+      const r0 = whaleWrap.getBoundingClientRect()
+      V.shiftX += (e.clientX < r0.left + r0.width / 2 ? -1 : 1) * 6
+      showSpeech(fill(pick(pool('patHand'))), 'warn')
+    }, 400)
+  } else if (zone === 'foot') {
+    // 戳脚：缩腿，最痒
+    react(() => {
+      playAccent('hop')
+      showSpeech(fill(pick(pool('patFoot'))), 'love')
+      sound.crawl()
+    }, 380)
   } else {
     // 按住身体 0.9 秒 → 让它趴下；再按一次它会自己站起来
-    holdTimer = setTimeout(() => {
-      if (!pressing || dragging) return
-      holdFired = true
+    react(() => {
       if (curState === 'stand') enterState('prone', true)
       else enterState('stand', true)
     }, 900)
@@ -1908,9 +2235,11 @@ window.addEventListener('mousemove', (e) => {
 })
 
 // 拖动时身体朝移动方向倾斜，像被拎着走
+let ghostGuard = true     // 防「幽灵抓握」：鼠标在窗口外松开时主动复位
 window.addEventListener('mousemove', (e) => {
   // 鼠标已经松开了却还在收事件（松手落在窗口外最常见）→ 立刻放下，绝不让它继续跟着
-  if ((pressing || dragging) && e.isTrusted && e.buttons === 0) { finishDrag(true); return }
+  // 注意：合成事件没有真实按键状态，所以自检会临时关掉这条（见 __petGhostGuard）
+  if (ghostGuard && (pressing || dragging) && e.isTrusted && e.buttons === 0) { finishDrag(true); return }
   if (!dragging) return
   window.pet.dragBeat()            // 告诉主进程「我还活着」，断了它自己收尾
   const dx = e.screenX - lastX
@@ -1977,7 +2306,7 @@ window.addEventListener('mouseup', (e) => {
     spawnHearts(7)
     spawnBubbles(10)
     if (curState === 'prone' || curState === 'supine') enterState('stand', false)
-    showSpeech(fill(pick(LINES.happy)), 'love')
+    showSpeech(fill(pick(pool('happy'))), 'love')
     return
   }
   lastClickAt = now
@@ -2009,6 +2338,9 @@ function setScale(v, save) {
   const k = Math.max(0.55, Math.min(2.0, Math.round(v * 100) / 100))
   if (Math.abs(k - curScale) < 0.005) return
   applyScale(k)
+  // 改大小的瞬间窗口会重排、Windows 会先报一次失焦；不压住的话
+  // 拖一下滑杆面板就自己关了（看起来像「调大小把面板弄没了」）
+  openedAt = Date.now()
   if (save !== false) {
     clearTimeout(scaleSaveTimer)
     scaleSaveTimer = setTimeout(() => window.pet.setConfig({ scale: k }), 60)
@@ -2080,16 +2412,43 @@ function scheduleIdleAction() {
 
 // 走到显示器边缘 → 转身往回走，别贴着边不动
 window.pet.onWalkEnd((info) => {
+  // 窗口停了就是「没在移动」了，帧要从侧身走路换回原地爬
+  walking = false
   if (info && info.edge && curState === 'crawl') {
     setTimeout(() => {
       if (curState === 'crawl' && !bubbleOpen && cfg.roam !== false) {
         // 往屏幕里侧走：贴到哪边就往反方向爬
         const midX = Math.round((screen.availWidth || window.screen.width) / 2)
         crawlDir = (window.screenX + 130) > midX ? -1 : 1
+        walking = true
         window.pet.walk(crawlDir, 2000 + Math.random() * 2200)
       }
     }, 600)
   }
+})
+
+// ── 右键菜单「让它做点什么」 ────────────────────────────
+// 它自己也会切姿势，但那是等它想起来；这里是你直接指挥。
+window.pet.onDo((what) => {
+  if (what === 'walk') {
+    // 先停一下再走：正在走的时候重复调 walk 会被 walkStart 的防重入挡掉
+    window.pet.walkStop()
+    walking = false
+    setTimeout(() => {
+      crawlDir = Math.random() < 0.5 ? -1 : 1
+      enterState('crawl', true)
+    }, 240)
+    return
+  }
+  if (['stretch', 'prone', 'sleep', 'stand'].includes(what)) {
+    if (bubbleOpen) setBubble(false)     // 面板挡在它前面，动作就白做了
+    enterState(what, true)
+  }
+})
+
+window.pet.onOpenSkins(() => {
+  const b = document.getElementById('btnSkin')
+  if (b) b.click()
 })
 
 // ── 皮套 UI ─────────────────────────────────────────────
@@ -2231,6 +2590,7 @@ if (btnSkinFolder) {
 // ── 启动 ────────────────────────────────────────────────
 async function boot() {
   cfg = await window.pet.getConfig()
+  applyLang()                                   // 台词语言：跟系统或按配置
   applyScale(cfg.scale)
   await applySkin(cfg.skin || 'whale-maid')     // 先装皮套，后面 enterState 才有帧可切
   dsh = await window.pet.getDshSettings()
@@ -2239,6 +2599,13 @@ async function boot() {
 
   const data = await window.pet.getData()
   render(data)
+
+  // 拿了昨天/今天已经用掉多少 AI 额度（关着就是 0）
+  window.pet.aiState().then((s) => {
+    aiSpent = s.spent || 0
+    aiCalls = s.calls || 0
+    refreshTip()
+  }).catch(() => { /* 拿不到就不显示，不编数字 */ })
 
   // 默认收起：桌面上只有一只角色 + 一个余额胶囊
   bubble.classList.add('hidden')
@@ -2285,8 +2652,29 @@ window.__petAction = (name) => {
   return canvas.className
 }
 window.__petSetState = (name) => { enterState(name, false); return curState }
+// 部位判定：自检要确认「头顶 / 脸 / 手 / 脚」真的分开，而不是只有头和非头
+window.__petZone = (x, y) => hitZone(x, y)
+// 情绪：自检要看得到 pet / annoy / bore 三个量在动
+window.__petMood = () => ({ mood: curMood, pet: mood.pet, annoy: mood.annoy, bore: mood.bore, struggled: mood.struggled })
+// 自检用合成点击时临时关掉「幽灵抓握」保护：合成事件不带真实按键状态，
+// 旁边真实鼠标一动就会被判成「松手了」，把点击吃掉（偶发失败的真因）
+window.__petGhostGuard = (v) => { ghostGuard = !!v; return ghostGuard }
+// 三套语言的台词都能取到（缺翻译会回落中文，但不能整组缺失）
+window.__petLangs = () => Object.keys(I18N)
+window.__petPool = (lang, kind) => {
+  const t = I18N[lang]
+  if (!t) return []
+  const v = t[kind] !== undefined ? t[kind] : (t.state ? t.state[kind] : undefined)
+  if (Array.isArray(v)) return v.slice()
+  if (v && typeof v === 'object') return Object.keys(v)   // state 这一组是对象，返回它有哪些姿势
+  return []
+}
 window.__petHearts = (n) => { spawnHearts(n || 3); return hearts.children.length }
-window.__petSay = (kind) => { showSpeech(fill(pick(LINES[kind] || LINES.hello))); return true }
+window.__petSay = (kind) => {
+  const arr = pool(kind)
+  showSpeech(fill(pick(arr.length ? arr : pool('hello'))))
+  return true
+}
 window.__petSound = () => {
   try { sound.tone(440, 0.05, 'sine', 0.02); return true } catch { return false }
 }
@@ -2355,9 +2743,11 @@ window.__petSoundAll = () => {
 
 window.pet.onConfig((next) => {
   const skinChanged = !!next.skin && next.skin !== (cfg.skin || '')
+  const langChanged = (next.lang || 'auto') !== (cfg.lang || 'auto')
   const agentsChanged = JSON.stringify(next.profiles || []) !== JSON.stringify(cfg.profiles || []) ||
     next.activeProfile !== cfg.activeProfile
   cfg = next
+  if (langChanged) applyLang()              // 台词语言换了，下一句就用新语言
   if (agentsChanged) syncAgentUI()          // 托盘/另一处改了 Agent 列表也要跟上
   applyScale(next.scale)
   relayout()

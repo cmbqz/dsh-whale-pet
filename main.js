@@ -120,7 +120,14 @@ const DEFAULT_CONFIG = {
   wbCredits: null,         // WorkBuddy 积分：官方没有开放余额接口，读不到时由用户手填
   wbCreditsAt: 0,          // 手填时间
   petName: '小鲸鱼',
-  skin: 'whale-maid'       // 当前皮套 id（见 skins/<id>/skin.json）
+  skin: 'whale-maid',      // 当前皮套 id（见 skins/<id>/skin.json）
+  lang: 'auto',            // 台词语言：auto（跟系统）/ zh / en / ja
+  // ── 让它说话（会花钱的那个功能，默认关）──
+  ai: false,               // 关着的时候一句模型都不调，仍然是零 token
+  aiDailyLimit: 200,       // 每天最多说多少句（每句 = 一次 API 调用）
+  aiCalls: 0,              // 今天已调用次数
+  aiSpent: 0,              // 今天它自己花掉的 ¥（按 usage 估）
+  aiDay: ''                // 上面两个数属于哪一天，跨天自动清零
 }
 
 let config = { ...DEFAULT_CONFIG }
@@ -418,14 +425,46 @@ ipcMain.handle('skin:import', async () => {
 })
 
 // ── 北京时间与峰谷价 ────────────────────────────────────────
-// 高峰：北京时间周一至周五 9:00-12:00、14:00-18:00，其余（含周末）为空闲价
+// 规则（与 DSH 官方鲸鱼插件 dsh-whale-widget 同源，均出自官方定价页
+// https://api-docs.deepseek.com/zh-cn/quick_start/pricing）：
+//   高峰：北京时间 周一至周五（不含中国法定节假日）9:00-12:00、14:00-18:00
+//   其余：包括周末、调休上班的周末、以及法定节假日全天 —— 一律按空闲（谷）价
+// 时间线：2026-08-17 峰谷定价实施 → 08-23 周末全天谷价 → 09-19 补充「法定节假日全天谷价」
 const PEAK_WINDOWS = [[9, 12], [14, 18]]
+
+// 法定节假日（放假的日期）。只列「放假」的日子，调休上班日都落在周末，
+// 按「周末也算谷价」的规则天然成立，不用单列。
+// 依据：《国务院办公厅关于 2026 年部分节假日安排的通知》（国办发明电〔2025〕7 号）
+// ⚠️ 每年 11 月国务院发布次年安排后，这里必须补上下一年的日期。
+//    表里没有的年份不判节假日（退回「周末 + 时段」的默认规则），
+//    宁可少算一点谷价，也不会把「工作日放假」误报成高峰。
+const HOLIDAY_VALLEY = {
+  '2026-01-01': 1, '2026-01-02': 1, '2026-01-03': 1, // 元旦 1/1-1/3（1/4 周日上班）
+  '2026-02-15': 1, '2026-02-16': 1, '2026-02-17': 1, // 春节 2/15-2/23
+  '2026-02-18': 1, '2026-02-19': 1, '2026-02-20': 1,
+  '2026-02-21': 1, '2026-02-22': 1, '2026-02-23': 1,
+  '2026-04-04': 1, '2026-04-05': 1, '2026-04-06': 1, // 清明
+  '2026-05-01': 1, '2026-05-02': 1, '2026-05-03': 1, // 劳动节 5/1-5/5（5/9 周六上班）
+  '2026-05-04': 1, '2026-05-05': 1,
+  '2026-06-19': 1, '2026-06-20': 1, '2026-06-21': 1, // 端午
+  '2026-09-25': 1, '2026-09-26': 1, '2026-09-27': 1, // 中秋
+  '2026-10-01': 1, '2026-10-02': 1, '2026-10-03': 1, // 国庆 10/1-10/7
+  '2026-10-04': 1, '2026-10-05': 1, '2026-10-06': 1, '2026-10-07': 1
+  // 2027 年安排发布后在此追加，格式同上
+}
 
 function beijingNow(now = new Date()) {
   return new Date(now.getTime() + (now.getTimezoneOffset() + 480) * 60000)
 }
 
+/** 北京时间的 YYYY-MM-DD（用来查节假日表） */
+function bjDayKey(bj) {
+  return bj.getFullYear() + '-' + pad2(bj.getMonth() + 1) + '-' + pad2(bj.getDate())
+}
+
 function isPeakAt(bj) {
+  // 法定节假日全天按谷价（含工作日放假）
+  if (HOLIDAY_VALLEY[bjDayKey(bj)]) return false
   const day = bj.getDay()
   if (day === 0 || day === 6) return false
   const h = bj.getHours() + bj.getMinutes() / 60
@@ -615,6 +654,136 @@ async function fetchBalanceFromApi() {
     return { error: '请求失败：' + String(err.message || err).slice(0, 60) }
   }
 }
+
+// ── 让它说话（唯一会花钱的功能，默认关闭）──────────────────
+/**
+ * 这个程序原本的卖点是「零 token」。这是唯一会破坏它的功能，所以设计成：
+ *   · 默认关（config.ai = false），关着一句都不调
+ *   · 只能手动开、随时能关
+ *   · 每天有调用上限（config.aiDailyLimit），超了就退回本地台词
+ *   · 每次调用估出花了多少钱，面板上实时显示「它自己花了 ¥0.00x」
+ *
+ * 为什么要 API Key、不能用 DSH 的登录态（实测过，不是猜的）：
+ *   DSH 存在 ~/.dsh/.credentials.yaml 里的是**平台会话 token**，只能带
+ *   x-dsh-auth-token 头调 platform.deepseek.com 的网页接口（查余额）；
+ *   api.deepseek.com 的 /chat/completions 只认 Bearer + API Key，
+ *   拿会话 token 去调会直接被挡回来。官方没有开放「用账号身份调模型」。
+ */
+const AI_MODEL = 'deepseek-chat'
+// DeepSeek 官方价（元 / 百万 token），[谷价, 峰价]。Flash 档：命中 0.02/0.04、未命中 1/2、输出 4/8
+const AI_PRICE = { hit: [0.02, 0.04], miss: [1, 2], out: [4, 8] }
+
+function aiResetIfNewDay() {
+  const d = dayKey(new Date())
+  if (config.aiDay === d) return
+  config.aiDay = d
+  config.aiCalls = 0
+  config.aiSpent = 0
+  saveConfig()
+}
+
+/** 估算这一次调用花了多少钱（按 usage 的 token 数 × 当前时段单价） */
+function aiCostOf(usage) {
+  const peak = isPeakAt(beijingNow())
+  const k = peak ? 1 : 0
+  const hit = Number(usage.prompt_cache_hit_tokens || 0)
+  const miss = Number(usage.prompt_cache_miss_tokens != null
+    ? usage.prompt_cache_miss_tokens
+    : (usage.prompt_tokens || 0) - hit)
+  const out = Number(usage.completion_tokens || 0)
+  const c = (hit * AI_PRICE.hit[k] + miss * AI_PRICE.miss[k] + out * AI_PRICE.out[k]) / 1e6
+  return Math.max(0, c)
+}
+
+let aiLastAt = 0
+
+/**
+ * 让模型说一句话。
+ * ctx 由渲染层给：余额、今日花费、时段、心情、刚发生了什么。
+ * 失败一律返回 ok:false，调用方回落本地台词 —— 断网也不该让桌宠哑掉。
+ */
+async function aiAsk(payload) {
+  if (!config.ai) return { ok: false, error: 'off' }
+  if (!config.apiKey) return { ok: false, error: 'no-key' }
+  aiResetIfNewDay()
+  if ((config.aiCalls || 0) >= (config.aiDailyLimit || 200)) {
+    return { ok: false, error: 'limit', calls: config.aiCalls, spent: config.aiSpent }
+  }
+  // 两次之间至少隔 12 秒：防手贱连点把额度刷光
+  if (Date.now() - aiLastAt < 12000) return { ok: false, error: 'too-soon' }
+
+  const ctx = (payload && payload.ctx) || {}
+  const scene = (payload && payload.scene) || 'idle'
+  const langName = ctx.lang === 'en' ? 'English' : ctx.lang === 'ja' ? 'Japanese' : '简体中文'
+
+  const sys = [
+    '你是一只住在 Windows 桌面角落的鲸鱼女仆桌宠，名字叫小鲸鱼。',
+    '你在帮主人盯着 DeepSeek 的余额。',
+    '说话风格：慵懒、嘴硬心软、有点小脾气但不刻薄，不说敬语，不用颜文字，不解释自己是 AI。',
+    '每次只回一句话，不超过 22 个汉字（英文不超过 14 个词），不加引号，不换行。',
+    '语言：' + langName + '。'
+  ].join('\n')
+
+  const facts = [
+    '当前余额：' + (typeof ctx.balance === 'number' ? '¥' + ctx.balance.toFixed(2) : '未知'),
+    '今日已用：' + (typeof ctx.todayUsage === 'number' ? '¥' + ctx.todayUsage.toFixed(2) : '未知'),
+    '今日预算：' + (typeof ctx.dailyBudget === 'number' ? '¥' + ctx.dailyBudget.toFixed(2) : '未知'),
+    '时段：' + (ctx.peak ? '高峰价' : '谷价'),
+    '心情：' + (ctx.mood || 'calm'),
+    '刚刚发生：' + (ctx.event || '没什么特别的事')
+  ].join('\n')
+
+  try {
+    const res = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + config.apiKey
+      },
+      body: JSON.stringify({
+        model: AI_MODEL,
+        messages: [
+          { role: 'system', content: sys },
+          { role: 'user', content: facts + '\n\n场景：' + scene + '\n用一句话回应。' }
+        ],
+        max_tokens: 60,
+        temperature: 1.1,
+        stream: false
+      }),
+      signal: AbortSignal.timeout(15000)
+    })
+    if (!res.ok) {
+      const t = await res.text().catch(() => '')
+      return { ok: false, error: 'HTTP ' + res.status + ' ' + t.slice(0, 80) }
+    }
+    const body = await res.json()
+    const text = body && body.choices && body.choices[0] && body.choices[0].message
+      ? String(body.choices[0].message.content || '').trim().replace(/^["'「]|["'」]$/g, '')
+      : ''
+    if (!text) return { ok: false, error: 'empty' }
+
+    const cost = aiCostOf(body.usage || {})
+    config.aiCalls = (config.aiCalls || 0) + 1
+    config.aiSpent = Number(((config.aiSpent || 0) + cost).toFixed(6))
+    saveConfig()
+    aiLastAt = Date.now()
+    return { ok: true, text: text.slice(0, 80), cost, calls: config.aiCalls, spent: config.aiSpent }
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err).slice(0, 80) }
+  }
+}
+
+ipcMain.handle('ai:say', (_e, payload) => aiAsk(payload))
+ipcMain.handle('ai:state', () => {
+  aiResetIfNewDay()
+  return {
+    on: !!config.ai,
+    hasKey: !!config.apiKey,
+    calls: config.aiCalls || 0,
+    limit: config.aiDailyLimit || 200,
+    spent: config.aiSpent || 0
+  }
+})
 
 // ── WorkBuddy 积分 ──────────────────────────────────────────
 /**
@@ -1218,13 +1387,23 @@ ipcMain.on('drag:end', () => endDrag(false))
  */
 let walkTimer = null
 
-function walkStop(persist) {
+/**
+ * 停止走动。
+ * 只要是真的停下来了就要通知渲染层 —— 它要据此把侧身走路帧换回原地爬帧，
+ * 不发的话窗口停了、人还在原地踏步。
+ * edge=true 表示撞到屏幕边缘（渲染层会掉头继续走）。
+ */
+function walkStop(persist, edge) {
+  const wasWalking = !!walkTimer
   if (walkTimer) { clearInterval(walkTimer); walkTimer = null }
   if (persist !== false && win && !win.isDestroyed()) {
     const b = win.getBounds()
     config.ax = b.x + b.width
     config.ay = b.y + b.height
     saveConfig()
+  }
+  if (wasWalking && win && !win.isDestroyed()) {
+    try { win.webContents.send('pet:walk-end', { edge: !!edge }) } catch { /* 忽略 */ }
   }
 }
 
@@ -1247,14 +1426,12 @@ function walkStart(dir, ms) {
     if (nx <= minX || nx >= maxX) {
       nx = Math.max(minX, Math.min(maxX, nx))
       win.setPosition(Math.round(nx), b.y)
-      walkStop()
-      try { win.webContents.send('pet:walk-end', { edge: true }) } catch { /* 忽略 */ }
+      walkStop(undefined, true)          // 撞边：通知渲染层并让它掉头
       return
     }
     win.setPosition(Math.round(nx), b.y)
     if (Date.now() > until) {
-      walkStop()
-      try { win.webContents.send('pet:walk-end', { edge: false }) } catch { /* 忽略 */ }
+      walkStop(undefined, false)         // 走完：通知渲染层换回原地姿势
     }
   }, 16)
 }
@@ -1552,10 +1729,48 @@ function buildQuickMenu() {
   return Menu.buildFromTemplate([
     { label: '看余额明细', click: () => send('ui:open-panel') },
     { type: 'separator' },
+    // 不用等它自己想起来：直接指挥它做点什么
+    { label: '让它做点什么', submenu: [
+      { label: '去走两圈', click: () => send('ui:do', 'walk') },
+      { label: '伸个懒腰', click: () => send('ui:do', 'stretch') },
+      { label: '趴一会儿', click: () => send('ui:do', 'prone') },
+      { label: '睡一会儿', click: () => send('ui:do', 'sleep') },
+      { label: '站起来', click: () => send('ui:do', 'stand') },
+      { type: 'separator' },
+      { label: '换皮套…', click: () => { send('ui:open-panel'); setTimeout(() => send('ui:open-skins'), 600) } }
+    ] },
+    { type: 'separator' },
     ...agentMenuItems(),
     { type: 'separator' },
     { label: '角色大小（当前 ' + Math.round(scaleFactor() * 100) + '%）', submenu: sizeSubmenu() },
     { label: '让它在屏幕上走动', type: 'checkbox', checked: config.roam !== false, click: (i) => updateConfig({ roam: i.checked, roamSet: true }) },
+    { label: '台词语言', submenu: [
+      { label: '跟随系统', type: 'radio', checked: (config.lang || 'auto') === 'auto', click: () => updateConfig({ lang: 'auto' }) },
+      { label: '中文', type: 'radio', checked: config.lang === 'zh', click: () => updateConfig({ lang: 'zh' }) },
+      { label: 'English', type: 'radio', checked: config.lang === 'en', click: () => updateConfig({ lang: 'en' }) },
+      { label: '日本語', type: 'radio', checked: config.lang === 'ja', click: () => updateConfig({ lang: 'ja' }) }
+    ] },
+    // 唯一会花钱的开关：默认关，开着的时候每句话都是一次 API 调用
+    { label: '让它说话（每句都花钱）', type: 'checkbox', checked: !!config.ai, click: (item) => {
+      if (item.checked && !config.apiKey) {
+        item.checked = false
+        dialog.showMessageBox(win || undefined, {
+          type: 'info',
+          message: '需要先填 API Key',
+          detail: [
+            'DSH 的登录态只能查余额，不能调模型 —— 官方没开放用账号身份调用 /chat/completions，',
+            '所以这个功能只能用 API Key 付费，和 DSH 的钱包是分开的。',
+            '',
+            '面板里「API Key」那一行填自己的 sk- 开头的 key 就能开。',
+            '',
+            '开之前想清楚：这是这个程序唯一会花钱的功能。',
+            '关着的时候一句模型都不调，仍然是零 token。'
+          ].join('\n')
+        })
+        return
+      }
+      updateConfig({ ai: item.checked })
+    } },
     { label: '立即刷新', click: async () => {
       if (!win || win.isDestroyed()) return
       const snap = await getSnapshot()
@@ -1576,15 +1791,19 @@ function showHelp() {
       '点「¥ 胶囊」：打开/收起信息面板（唯一的数据入口）',
       '单击角色：逗它一下（看它此刻心情，随机一个反应）',
       '双击角色：连着蹦两下、撒爱心',
-      '按住头顶 0.7 秒：摸头',
+      '按住头顶 0.7 秒：摸头（爱心最多）',
+      '按住脸 0.4 秒：捏脸，会脸红抗议',
+      '按住手 0.4 秒：抓手，它会甩开',
+      '按住脚 0.4 秒：戳脚，最痒',
       '按住身体 0.9 秒：趴下 / 起来',
-      '拖动：拎着走，松手会「落地」弹一下',
+      '拖动：拎着走，悬空超过 1 秒会挣扎、会抱怨',
       'Ctrl + 滚轮（在角色上）：直接缩放',
-      '右键角色：快捷菜单（大小、走动、开程序）',
+      '右键角色：快捷菜单（让它做什么、大小、走动、开程序）',
       '托盘右键：推理档位、提醒阈值、音效、开机自启',
       '',
       '它会自己有事做：累了趴下、困了睡（冒 Zzz）、',
-      '无聊了在桌面底部走来走去、偶尔伸个懒腰。'
+      '无聊了在桌面上侧身走来走去、偶尔伸个懒腰。',
+      '摸太多它会烦，长时间没人理它会无聊。'
     ].join('\n')
   })
 }

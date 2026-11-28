@@ -27,6 +27,9 @@ contextBridge.exposeInMainWorld('pet', {
   setPanelHeight: (h) => ipcRenderer.send('ui:panel-height', h),
   showMenu: () => ipcRenderer.send('ui:show-menu'),
   onOpenPanel: (cb) => ipcRenderer.on('ui:open-panel', () => cb()),
+  // 右键菜单直接指挥：walk / stretch / prone / sleep / stand
+  onDo: (cb) => ipcRenderer.on('ui:do', (_e, what) => cb(what)),
+  onOpenSkins: (cb) => ipcRenderer.on('ui:open-skins', () => cb()),
 
   // 走动：让窗口本身在桌面底部移动（渲染层管不到窗口外面）
   walk: (dir, ms) => ipcRenderer.send('pet:walk', { dir, ms }),
@@ -53,5 +56,9 @@ contextBridge.exposeInMainWorld('pet', {
   // DSH 设置（模型 / 推理档位）
   getDshSettings: () => ipcRenderer.invoke('dsh:get-settings'),
   setDshSettings: (patch) => ipcRenderer.invoke('dsh:set-settings', patch),
-  restoreDsh: () => ipcRenderer.invoke('dsh:restore')
+  restoreDsh: () => ipcRenderer.invoke('dsh:restore'),
+
+  // 让它说话（会花钱，默认关）：一次调用一句话
+  aiSay: (payload) => ipcRenderer.invoke('ai:say', payload),
+  aiState: () => ipcRenderer.invoke('ai:state')
 })

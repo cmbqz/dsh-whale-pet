@@ -57,6 +57,10 @@ html, body {
   transform-origin: 50% 100%;
   transition: transform 0.18s ease;
   filter: drop-shadow(0 8px 14px rgba(43, 58, 103, 0.2));
+  /* 给姿势层的 rotateX/rotateY 一点透视：走动时身体微微侧转，
+     立绘才有厚度，不会像一张纸在桌面上平移。数值越小透视越强。 */
+  perspective: 760px;
+  perspective-origin: 50% 78%;
 }
 
 #whaleWrap:hover { transform: scale(1.02); }

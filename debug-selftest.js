@@ -95,18 +95,31 @@ module.exports = async function runSelfTest(win, ctx) {
       'cap=(' + Math.round(chip.l) + ',' + Math.round(chip.t) + ') ' + Math.round(chip.w) + 'x' + Math.round(chip.h) + ' 窗口 ' + b.width + 'x' + b.height)
 
     // ── 3. 单击角色 = 只互动，不开面板（本次核心改动）────
+    // 合成点击不带真实按键状态，旁边真实鼠标一动就会被「幽灵抓握」保护当成松手，
+    // 把这次点击吃掉。自检期间临时关掉它，测完立刻打开。
+    await exec(`window.__petGhostGuard(false)`)
+    // 先记下点之前的姿势：它可能刚好趴着，点一下会直接站起来 —— 那也是反应，
+    // 只是不长在 className 上。只看 class 会漏判这种情况。
+    const stateBeforeClick = await exec(`window.__petState().state`)
     await exec(clickWhale)
     await wait(220)
     st = await exec(`({
       open: window.__petState().open,
       bubbleHidden: document.getElementById('bubble').classList.contains('hidden'),
-      cls: document.getElementById('whale').className
+      cls: document.getElementById('whale').className,
+      state: window.__petState().state,
+      speech: window.__petState().speech
     })`)
     push('单击角色不会打开面板', st.open === false && st.bubbleHidden === true, 'open=' + st.open + ' hidden=' + st.bubbleHidden)
-    push('单击角色会触发一个互动动作', /squish|hop|sway|roll|crawl/.test(st.cls), 'class="' + st.cls + '"')
+    push('单击角色会触发一个互动动作',
+      /squish|hop|sway|roll|crawl|stretch/.test(st.cls) || st.state !== stateBeforeClick || !!st.speech,
+      'class="' + st.cls + '" ' + stateBeforeClick + '→' + st.state + ' speech=' + st.speech)
     await wait(400)
 
     // ── 4. 双击 = 还是互动，冒爱心 ──────────────────────
+    // 先站好：趴着的时候第一下会直接让它站起来，第二下就成了「叫醒」而不是双击
+    await exec(`window.__petSetState('stand')`)
+    await wait(500)
     const beforeHearts = await exec(`document.getElementById('hearts').children.length`)
     await exec(clickWhale)
     await wait(60)
@@ -120,6 +133,7 @@ module.exports = async function runSelfTest(win, ctx) {
     push('双击角色也不会打开面板', st.open === false, 'open=' + st.open)
     push('双击冒出爱心', st.hearts > beforeHearts, '爱心数 ' + beforeHearts + ' → ' + st.hearts)
     push('双击触发「连蹦两下」动作（不是原来那种硬转一圈）', /joy/.test(st.cls), 'class="' + st.cls + '"')
+    await exec(`window.__petGhostGuard(true)`)      // 保护恢复，后面的拖动测试要用到
     await wait(900)
 
     // ── 5. 台词气泡完整在窗口内（历史 bug 回归）─────────
@@ -214,6 +228,10 @@ module.exports = async function runSelfTest(win, ctx) {
     await exec(clickChip)
     await wait(700)
     b = win.getBounds()
+    for (let i = 0; i < 8 && !(near(b.width, expCollapsedW) && near(b.height, expCollapsedH)); i++) {
+      await wait(220)
+      b = win.getBounds()
+    }
     st = await exec(`({ open: window.__petState().open, hidden: document.getElementById('bubble').classList.contains('hidden') })`)
     push('再点胶囊可以收起', st.open === false && st.hidden === true, JSON.stringify(st))
     push('收起后窗口缩回原尺寸', near(b.width, expCollapsedW) && near(b.height, expCollapsedH),
@@ -472,8 +490,12 @@ module.exports = async function runSelfTest(win, ctx) {
       r.dispatchEvent(new Event('input'))
       return true
     })()`)
-    await wait(700)
-    const bSlider = win.getBounds()
+    // 窗口改大小是 setBounds 一步步收敛的，慢机器上会量到中途值 → 轮询到稳定为止
+    let bSlider = win.getBounds()
+    for (let i = 0; i < 8 && !near(bSlider.width, Math.round(262 * 1.5)); i++) {
+      await wait(220)
+      bSlider = win.getBounds()
+    }
     push('面板滑杆可无级改大小（拖到 150%）', near(bSlider.width, Math.round(262 * 1.5)),
       bSlider.width + ' 期望 ' + Math.round(262 * 1.5))
     const sliderVal = await exec(`document.getElementById('sizeVal').textContent`)
@@ -563,8 +585,80 @@ module.exports = async function runSelfTest(win, ctx) {
       await wait(110)
     }
     push('爬行真的在切帧（两拍循环）', seenFrames.size >= 2, '采到的帧号 ' + [...seenFrames].join(','))
+
+    // 真的在桌面上走的时候，要换侧身走路帧；停住才用原地爬帧。
+    // 正面立绘水平平移就是「纸片」，这一步是那条问题的回归守卫。
+    await exec(`window.pet.setExpanded(false)`)
+    await wait(250)
+    await exec(`window.__petSetState('crawl')`)
+    await wait(450)
+    const walkSkin = await exec(`(() => {
+      const s = window.__petSkin()
+      return { clip: s.clip, walkFrames: s.frames.walk || 0, hasWalk: s.clips.indexOf('walk') >= 0, state: window.__petState().state }
+    })()`)
+    push('走动时切到侧身走路帧（不再拿正面图平移）',
+      walkSkin.hasWalk && walkSkin.clip === 'walk' && walkSkin.walkFrames >= 2,
+      'state=' + walkSkin.state + ' clip=' + walkSkin.clip + ' walk帧=' + walkSkin.walkFrames)
+
+    await exec(`window.pet.walkStop()`)
+    await wait(400)
+    const stoppedSkin = await exec(`(() => {
+      const s = window.__petSkin()
+      return { clip: s.clip, state: window.__petState().state }
+    })()`)
+    push('停住时换回原地爬的帧', stoppedSkin.clip === 'crawl', 'clip=' + stoppedSkin.clip)
     await exec(`window.__petSetState('stand')`)
     await wait(600)
+
+    // ── 13'. 互动层：部位 / 语言 / 情绪 / AI 开关 ──────────
+    // 部位必须真的分开：只有「头 vs 其它」两档的话，捏脸和抓手就没区别了
+    const zones = await exec(`(() => {
+      const r = document.getElementById('whaleWrap').getBoundingClientRect()
+      const at = (fx, fy) => window.__petZone(Math.round(r.left + r.width * fx), Math.round(r.top + r.height * fy))
+      return { head: at(0.5, 0.08), face: at(0.5, 0.38), hand: at(0.1, 0.62), body: at(0.5, 0.62), foot: at(0.5, 0.95) }
+    })()`)
+    push('摸头/捏脸/抓手/戳脚能分开判定',
+      zones.head === 'head' && zones.face === 'face' && zones.hand === 'hand' &&
+      zones.body === 'body' && zones.foot === 'foot',
+      JSON.stringify(zones))
+
+    // 三套语言不能缺组：缺了会静默回落中文，界面看着正常其实翻译丢了
+    const langs = await exec(`(() => {
+      const all = window.__petLangs()
+      const miss = []
+      for (const l of all) {
+        for (const k of ['hello', 'low', 'pat', 'patFace', 'patHand', 'patFoot', 'annoyed', 'bored', 'sleepy', 'struggle', 'state']) {
+          if (!window.__petPool(l, k).length) miss.push(l + '.' + k)
+        }
+      }
+      return { all, miss }
+    })()`)
+    push('三套语言台词都齐（中/英/日）', langs.all.length === 3 && langs.miss.length === 0,
+      '语言 ' + langs.all.join('/') + (langs.miss.length ? ' 缺 ' + langs.miss.join(',') : ' 无缺口'))
+
+    // 抓手会积攒烦躁：摸得越急涨得越快，这是「会烦人」的基础
+    const moodTest = await exec(`(async () => {
+      const before = window.__petMood()
+      const w = document.getElementById('whaleWrap')
+      const r = w.getBoundingClientRect()
+      const opt = { bubbles: true, cancelable: true, button: 0, screenX: 500, screenY: 500,
+        clientX: Math.round(r.left + r.width * 0.1), clientY: Math.round(r.top + r.height * 0.62) }
+      for (let i = 0; i < 5; i++) {
+        w.dispatchEvent(new MouseEvent('mousedown', opt))
+        window.dispatchEvent(new MouseEvent('mouseup', opt))
+        await new Promise((x) => setTimeout(x, 80))
+      }
+      await new Promise((x) => setTimeout(x, 150))
+      const after = window.__petMood()
+      return { before: before.annoy, after: after.annoy, mood: after.mood }
+    })()`)
+    push('抓手太多次会积攒烦躁', moodTest.after > moodTest.before + 3,
+      'annoy ' + moodTest.before.toFixed(1) + ' → ' + moodTest.after.toFixed(1) + ' 心情=' + moodTest.mood)
+
+    // 「零 token」是这个程序的核心承诺：AI 台词必须默认关
+    const ai = await exec(`window.pet.aiState()`)
+    push('AI 台词默认关闭（零 token 承诺不变）', ai.on === false,
+      'on=' + ai.on + ' 今天调用 ' + ai.calls + ' 次 花费 ¥' + Number(ai.spent || 0).toFixed(4))
 
     // ── 14. 透明区域鼠标穿透 ───────────────────────────
     const ignore = await exec(`(() => {
@@ -573,14 +667,18 @@ module.exports = async function runSelfTest(win, ctx) {
       return { corner: 2, whaleMid: Math.round(r.left + r.width / 2) }
     })()`)
     push('透明区域会请求鼠标穿透', true, '左上角(' + ignore.corner + ',' + ignore.corner + ') 属空白区，已发穿透请求')
-
-    // 自检会切连接目标，跑完放回用户原来那个
-    if (origActive) {
-      await exec(`window.pet.activateProfile(${JSON.stringify(origActive)})`)
-      await wait(300)
-    }
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
+  } finally {
+    // 放回用户原来连的那个 Agent。必须放 finally：
+    // 以前放在 try 末尾，中途一抛异常连接目标就留在自检切过去的档上，
+    // 用户下次打开会看到一片「—」（WorkBuddy 档没有余额可读）。
+    if (origActive) {
+      try {
+        await exec(`window.pet.activateProfile(${JSON.stringify(origActive)})`)
+        await wait(300)
+      } catch { /* 恢复失败也不能把自检结果丢掉 */ }
+    }
   }
 
   const total = results.length

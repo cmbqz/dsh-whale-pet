@@ -25,6 +25,10 @@ OUT = os.path.join(ROOT, 'skins', 'whale-maid')
 CANVAS = (1024, 1536)
 GROUND_Y = 1528          # 内容底边贴这里，下面留 8px 防锯齿被切
 SAFE_W = 1000            # 内容最大宽度，两侧各留 12px
+# 站姿的高度就是全皮套的高度上限。侧身帧往往画得比正面高一截，
+# 如果放任它超出去，渲染器会按「最大帧」重新统一缩放，canvas 跟着变大、
+# 所有姿势都会缩水，切姿势时也会看出身高在跳。
+SAFE_H = 1378
 
 # 帧名 -> (源文件, 缩放策略)
 #   缩放策略 'fit' = 按 SAFE_W 自动收缩；数字 = 固定缩放比
@@ -35,10 +39,16 @@ FRAMES = [
     ('crawl_1.png', 'art-raw/Same_character__same_art_style_2026-11-28T05-31-43.png', 'fit'),
     ('supine.png', 'art-raw/Same_character__same_art_style_2026-11-28T05-33-03.png', 'fit'),
     ('sleep.png',  'art-raw/Same_character__same_art_style_2026-11-28T05-33-22.png', 'fit'),
+    # 侧身帧：走动用两拍（左右腿交替），爬行也用两拍（停住时原地爬，不能是静止图）
+    ('walk_0.png',      'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T06-24-22.png', 'fit'),
+    ('walk_1.png',      'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T06-25-20.png', 'fit'),
+    ('crawl_side.png',  'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T06-25-37.png', 'fit'),
+    ('crawl_side_1.png', 'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T06-32-11.png', 'fit'),
 ]
 
 # 同一段动画的各帧必须用同一个缩放比，否则播起来会「呼吸」——忽大忽小
-SAME_SCALE_GROUPS = [('crawl_0.png', 'crawl_1.png')]
+SAME_SCALE_GROUPS = [('crawl_0.png', 'crawl_1.png'), ('walk_0.png', 'walk_1.png'),
+                     ('crawl_side.png', 'crawl_side_1.png')]
 
 
 def cut_white(im):
@@ -73,6 +83,11 @@ def cut_white(im):
     return im
 
 
+def fit_scale(im):
+    """按宽、高两条安全线取最保守的缩放比。只缩不放，避免小图被拉糊。"""
+    return min(1.0, SAFE_W / im.width, SAFE_H / im.height)
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     loaded = {}
@@ -87,13 +102,13 @@ def main():
         kmins = []
         for n in group:
             im = loaded[n][0]
-            kmins.append(min(1.0, SAFE_W / im.width))
+            kmins.append(fit_scale(im))
         k = min(kmins)
         for n in group:
             loaded[n][1] = k
 
     for name, (im, mode, bb) in loaded.items():
-        k = min(1.0, SAFE_W / im.width) if mode == 'fit' else mode
+        k = fit_scale(im) if mode == 'fit' else mode
         if k != 1.0:
             im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
         canvas = Image.new('RGBA', CANVAS, (0, 0, 0, 0))
