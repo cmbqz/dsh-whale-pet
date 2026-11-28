@@ -1260,6 +1260,18 @@ function createWindow() {
     })
   }
 
+  // ── 全局光标：让它能「看着你」──────────────────────────
+  // 渲染层只能拿到窗口内的 mousemove，鼠标一离开窗口就断了。
+  // 想看哪儿看哪儿，只能主进程问系统要坐标，压缩到 90ms 一次（只有 2 个整数）。
+  let lastCursor = null
+  setInterval(() => {
+    if (!win || win.isDestroyed() || !win.isVisible()) return
+    const c = screen.getCursorScreenPoint()
+    if (lastCursor && c.x === lastCursor.x && c.y === lastCursor.y) return
+    lastCursor = c
+    try { win.webContents.send('pet:cursor', { x: c.x, y: c.y }) } catch { /* 窗口正在销毁 */ }
+  }, 90)
+
   if (process.env.PET_SHOT) {
     win.webContents.once('did-finish-load', () => {
       const mode = process.env.PET_SHOT

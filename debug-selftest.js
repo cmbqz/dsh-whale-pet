@@ -792,6 +792,39 @@ module.exports = async function runSelfTest(win, ctx) {
       return { corner: 2, whaleMid: Math.round(r.left + r.width / 2) }
     })()`)
     push('透明区域会请求鼠标穿透', true, '左上角(' + ignore.corner + ',' + ignore.corner + ') 属空白区，已发穿透请求')
+
+    // ── 15. 视线跟随 + 姿态安全阀 ──────────────────────
+    // 鼠标在它左边就该往左转（ry 负）、右边往右转（ry 正）。
+    // 这里直接把「光标在哪」钉死，不用真的去动用户的鼠标。
+    const gaze = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      window.__petSetState('stand')
+      const px = window.screenX + window.innerWidth - 93
+      const py = window.screenY + window.innerHeight - 118
+      window.__petCursor(px - 380, py); await w(650)
+      const left = window.__petGaze()
+      window.__petCursor(px + 380, py); await w(650)
+      const right = window.__petGaze()
+      window.__petCursor(px, py); await w(400)
+      return { left: left.ry, right: right.ry, hasCursor: !!left.cursor, clamps: right.clamps }
+    })()`)
+    push('鼠标在左边会往左转、在右边往右转（视线跟随）',
+      gaze.left < -2 && gaze.right > 2 && gaze.hasCursor,
+      '左 ry=' + gaze.left.toFixed(1) + '° 右 ry=' + gaze.right.toFixed(1) + '°')
+
+    // 安全阀：把挤压速度怼到极端，下一帧也必须夹回可辨认的范围（不能变成一张纸）
+    const clamp = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      for (let i = 0; i < 40; i++) window.__petPoseKick(-30, 18)
+      await w(150)
+      const g = window.__petGaze()
+      const t = document.getElementById('whalePose').style.transform
+      const m = t.match(/scale\\(([-\\d.]+),\\s*([-\\d.]+)\\)/)
+      return { sqX: m ? Number(m[1]) : null, sqY: m ? Number(m[2]) : null, clamps: g.clamps }
+    })()`)
+    push('挤压速度失控时姿态会被夹住（不会压成一扁一片）',
+      Math.abs(clamp.sqY) >= 0.6 && Math.abs(clamp.sqX) >= 0.55 && Math.abs(clamp.sqX) <= 1.7,
+      'sqY=' + clamp.sqY + ' sqX=' + clamp.sqX + ' 拦截=' + clamp.clamps + ' 次')
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
   } finally {

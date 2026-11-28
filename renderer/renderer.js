@@ -940,6 +940,11 @@ let liftHold = false  // 调试口专用：钉住「拎着」的状态，给自�
 let liftV = 0
 let dragVX = 0        // 水平拖动速度（px/帧），用来驱动摆荡
 let crawlDir = 1      // 爬行方向：1 向右 / -1 向左（角色跟着翻面）
+// 视线：窗口里的 mousemove 只在窗口内有效，鼠标跑到桌面上就断了，
+// 所以主进程每 90ms 报一次全局光标，这里换算成「从它这儿看过去」的方向。
+let cursorPt = null
+let gazeX = 0, gazeY = 0
+let patStreak = 0, lastPatAt = 0
 let dirX = 1          // 当前朝向（瞬时切换，不做插值）
 let walking = false   // 此刻是不是真的在桌面上移动（决定放走路帧还是原地爬帧）
 
@@ -1186,8 +1191,8 @@ function stopZzz() {
 }
 
 // ── 一次性动作：参数时间轴（有预备、有跟随、有回弹）──────
-const ACCENTS = ['squish', 'hop', 'spin', 'sway', 'roll', 'wake', 'joy']
-const ACCENT_MS = { squish: 340, hop: 620, spin: 900, sway: 1200, roll: 1100, wake: 520, joy: 1100 }
+const ACCENTS = ['squish', 'hop', 'spin', 'sway', 'roll', 'wake', 'joy', 'glance', 'tiptoe', 'scratch']
+const ACCENT_MS = { squish: 340, hop: 620, spin: 900, sway: 1200, roll: 1100, wake: 520, joy: 1100, glance: 1500, tiptoe: 980, scratch: 1700 }
 
 const easeInOut = (p) => (p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2)
 
@@ -1236,6 +1241,25 @@ const ACCENT_FN = {
   },
   // 摇晃：像重心没站稳
   sway: (p) => ({ lean: 8 * Math.sin(p * Math.PI * 2.3) * (1 - p * 0.5), shiftX: 4 * Math.sin(p * Math.PI * 2.3) }),
+  // 张望：左右各看一次，像在找你人在哪
+  glance: (p) => {
+    const a = Math.sin(p * Math.PI * 2 - Math.PI / 2) * Math.sin(p * Math.PI)
+    return { ry: 17 * a, lean: 1.6 * a, shiftX: 1.8 * a }
+  },
+  // 踮脚：脚跟抬起来落回去，连做三下（站着发呆时的下意识小动作）
+  tiptoe: (p) => {
+    const bump = (a, b, h) => (p < a || p > b ? 0 : Math.sin(((p - a) / (b - a)) * Math.PI) * h)
+    const up = bump(0.04, 0.30, 7) + bump(0.34, 0.60, 7) + bump(0.64, 0.90, 7)
+    return { sink: -up, sqY: 1 + up * 0.006, sqX: 1 - up * 0.003 }
+  },
+  // 挠头：偏头 + 小幅发抖，像在算这个月还剩多少钱
+  scratch: (p) => {
+    const s = Math.sin(p * Math.PI)
+    return {
+      lean: 6.5 * s + Math.sin(p * Math.PI * 7) * 1.7 * s,
+      ry: 9 * s, shiftX: -2.2 * s, sink: 1.4 * s
+    }
+  },
   // 打滚：改成「跳起来翻一个跟头」。
   // 原来是绕脚底原地匀速 360°——那一圈像钟表指针，而且转到一半人整个钻进桌面里，
   // 所以看着「很人机」。现在：蹲一下蓄力 → 弹起来 → 空中翻 → 落地压一下。
@@ -1535,8 +1559,30 @@ function frameStep(now) {
     ryTarget = Math.sin(phase) * 5.5
     rxTarget = -2.2 + Math.cos(phase * 2) * 0.9
   }
-  P.ry += (ryTarget - P.ry) * Math.min(1, dt * 7)
-  P.rx += (rxTarget - P.rx) * Math.min(1, dt * 7)
+  // 视线跟随：转身去看鼠标。立绘只有一张正面图，能动的只有整体的偏转 +
+  // 侧身帧，但配上「越近转得越多、太远慢慢回正」已经很像在看着你了。
+  {
+    let tx = 0, ty = 0
+    if (cursorPt && !action && !dragging) {
+      const px = (window.screenX || 0) + (window.innerWidth || 262) - 93   // 身体中心
+      const py = (window.screenY || 0) + (window.innerHeight || 340) - 118 // 胸口高度
+      const dx = cursorPt.x - px
+      const dy = cursorPt.y - py
+      const d = Math.hypot(dx, dy) || 1
+      // 离得越近越"看得清"；整屏之外就淡掉，免得它脑袋一直在乱转
+      const near = Math.max(0, Math.min(1, (620 - d) / 420))
+      tx = (dx / d) * near
+      ty = (dy / d) * near
+    }
+    gazeX += (tx - gazeX) * Math.min(1, dt * 5)
+    gazeY += (ty - gazeY) * Math.min(1, dt * 5)
+    if (curState !== 'sleep') {
+      ryTarget += gazeX * 14
+      rxTarget += -gazeY * 5.5
+    }
+  }
+  P.ry += (ryTarget - P.ry) * Math.min(1, dt * 9)
+  P.rx += (rxTarget - P.rx) * Math.min(1, dt * 9)
 
   // 翻跟头的时候转动中心要挪到腰上：绕脚底转会把上半身甩进桌面里
   const originY = (action && action.name === 'roll') ? '50% 58%' : '50% 100%'
@@ -2446,11 +2492,30 @@ whaleWrap.addEventListener('mousedown', (e) => {
   }
 
   if (zone === 'head') {
-    // 摸头 = 最正向的互动：爱心 + 气泡 + 音效
+    // 摸头 = 最正向的互动。但「每次反应都一样」最出戏，所以分三级：
+    // 1~2 下 → 轻轻晃 + 少量爱心；连着摸到 3 下 → 开心得蹦两下；
+    // 摸太多或已经烦了 → 摆手躲开（还会去看你的手在哪）。
     react(() => {
+      const now = Date.now()
+      patStreak = now - lastPatAt < 2600 ? patStreak + 1 : 1
+      lastPatAt = now
+      if (curMood === 'annoyed' || patStreak >= 5) {
+        playAccent('sway')
+        spawnBubbles(4)
+        showSpeech(fill(pick(pool('annoyed'))), 'warn')
+        return
+      }
+      if (patStreak >= 3) {
+        playAccent('joy')
+        spawnHearts(7)
+        spawnBubbles(8)
+        sound.happy()
+        say('pat')
+        return
+      }
       playAccent('sway')
-      spawnHearts(5)
-      spawnBubbles(6)
+      spawnHearts(3)
+      spawnBubbles(5)
       sound.happy()
       say('pat')
     }, 650)
@@ -2688,10 +2753,14 @@ function scheduleIdleAction() {
     if (!bubbleOpen && Date.now() - lastInteractAt > 12000) {
       // 站着才抖一下；趴着/躺着/睡着就安安稳稳待着，别一直抽（一直在抽最假）
       if (curState === 'stand') {
+        // 站着发呆时的下意识小动作：张望 / 踮脚 / 挠头 / 晃 / 蹦 / 说话 / 伸懒腰
         const r = Math.random()
-        if (r < 0.4) playAccent('sway')
-        else if (r < 0.65) playAccent('hop')
-        else if (r < 0.85) say('lazy')
+        if (r < 0.26) playAccent('glance')
+        else if (r < 0.44) playAccent('tiptoe')
+        else if (r < 0.58) playAccent('scratch')
+        else if (r < 0.72) playAccent('sway')
+        else if (r < 0.82) playAccent('hop')
+        else if (r < 0.93) say('lazy')
         else enterState('stretch', true)
       } else if (curState === 'supine' && Math.random() < 0.35) {
         playAccent('roll')            // 躺着翻个身，但姿势不变
@@ -2702,6 +2771,9 @@ function scheduleIdleAction() {
     scheduleIdleAction()
   }, wait)
 }
+
+// 主进程每 90ms 报一次全局光标位置：鼠标在桌面上任何地方，它都能转头看着你
+window.pet.onCursor((p) => { if (p && isFinite(p.x) && isFinite(p.y)) cursorPt = p })
 
 // 走到显示器边缘 → 转身往回走，别贴着边不动
 window.pet.onWalkEnd((info) => {
@@ -2956,6 +3028,12 @@ window.__petZone = (x, y) => hitZone(x, y)
 // 情绪：自检要看得到 pet / annoy / bore 三个量在动
 window.__petMood = () => ({ mood: curMood, pet: mood.pet, annoy: mood.annoy, bore: mood.bore, struggled: mood.struggled })
 window.__petLastAccent = () => ({ name: lastAccent.name, at: lastAccent.at })
+// 视线：自检要确认「鼠标在右边 → 它往右转」，以及姿态安全阀有没有生效
+window.__petGaze = () => ({ gazeX, gazeY, ry: P.ry, rx: P.rx, cursor: cursorPt, clamps: poseClampCount })
+// 自检用：直接把「光标在哪」钉死，验证左右转头方向对不对（不用真的动你的鼠标）
+window.__petCursor = (x, y) => { cursorPt = { x, y }; return cursorPt }
+// 自检用：往弹簧里灌一个极端冲量，验证安全阀真的会拦住（复现「压成一坨」那条路）
+window.__petPoseKick = (sqY, sqX) => { V.sqY += sqY; V.sqX += sqX; return { vSqY: V.sqY, vSqX: V.sqX } }
 // 自检要看情绪存档能不能往返，以及离线衰减算得对不对
 window.__petMoodSet = (m) => {
   mood.pet = Number(m && m.pet) || 0

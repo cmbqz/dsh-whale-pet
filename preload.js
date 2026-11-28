@@ -40,6 +40,8 @@ contextBridge.exposeInMainWorld('pet', {
   walk: (dir, ms) => ipcRenderer.send('pet:walk', { dir, ms }),
   walkStop: () => ipcRenderer.send('pet:walk-stop'),
   onWalkEnd: (cb) => ipcRenderer.on('pet:walk-end', (_e, info) => cb(info)),
+  // 全局光标位置（90ms 一次）：用来转身看着你
+  onCursor: (cb) => ipcRenderer.on('pet:cursor', (_e, p) => cb(p)),
 
   // 皮套：列表 / 加载帧图 / 切换 / 打开目录 / 导入一张图
   skinList: () => ipcRenderer.invoke('skin:list'),
