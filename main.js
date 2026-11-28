@@ -117,6 +117,9 @@ const DEFAULT_CONFIG = {
   say: true,               // 角色会不会冒出小台词
   scale: 1,                // 角色大小（0.55 ~ 2.0 连续可调，窗口按同一比例缩放）
   roam: true,              // 允许它自己在桌面底部走动（是真的在移动窗口，不是原地抖动）
+  // 常用动作：auto = 随它自己；其余值是它「更爱做」的那个姿势。
+  // 只在权重上加一档偏好，不是锁死成一个循环——它还是会有别的动作。
+  favAction: 'auto',
   wbCredits: null,         // WorkBuddy 积分：官方没有开放余额接口，读不到时由用户手填
   wbCreditsAt: 0,          // 手填时间
   petName: '小鲸鱼',
@@ -1219,7 +1222,10 @@ function createWindow() {
   win.webContents.on('render-process-gone', (_e, d) => trace('render-gone-detail', JSON.stringify(d)))
 
   // 点到桌面其他地方 → 自动收起气泡（省得挂在屏幕上挡视线）
+  // 自检期间关掉：跑测试的时候你在旁边点一下别的窗口，窗口一失焦面板就自己收起来，
+  // 「点明细」「再点胶囊收起」这些断言会整片变红 —— 那是你的手，不是它的 bug。
   win.on('blur', () => {
+    if (process.env.PET_SELFTEST) return
     if (expanded && win && !win.isDestroyed()) {
       try { win.webContents.send('ui:collapse') } catch { /* 忽略 */ }
     }
@@ -1580,7 +1586,13 @@ function walkStop(persist, edge) {
 
 function walkStart(dir, ms) {
   if (!win || win.isDestroyed()) return
-  if (expanded) return                      // 面板开着别乱跑，会跟气泡抢位置
+  // 面板开着：这次走动不执行，但必须明确回一句 walk-end。
+  // 以前这里是静默 return，渲染层已经把 walking 置成 true 却永远等不到通知，
+  // 于是窗口不动、人一直挂在侧身走路帧上 —— 就是「老是侧着身僵在那儿」那个现象。
+  if (expanded) {
+    try { win.webContents.send('pet:walk-end', { edge: false, rejected: true }) } catch { /* 忽略 */ }
+    return
+  }
   if (walkTimer) return
   const d = dir >= 0 ? 1 : -1
   const step = 4.4 * scaleFactor()
@@ -1899,6 +1911,40 @@ function sizeSubmenu() {
   ]
 }
 
+// ── 常用动作 ──────────────────────────────────────────────
+// 「它经常做的那个动作」。auto 就是原来那套随机权重；选了别的，渲染层会把那个
+// 姿势的权重抬一档（FAV_WEIGHT），它大部分时候做这个，偶尔也做点别的。
+// 放在右键菜单而不是面板：面板展开后窗口已经很大，再加一行还要往上长一截。
+const FAV_LABELS = [
+  ['auto', '自动（随它自己）'],
+  ['stand', '站着'],
+  ['crawl', '来回走'],
+  ['prone', '趴着'],
+  ['supine', '躺着'],
+  ['sleep', '睡觉'],
+  ['stretch', '伸懒腰'],
+  ['work', '坐桌前（上班）']
+]
+
+function favLabelOf(v) {
+  const hit = FAV_LABELS.find(([k]) => k === (v || 'auto'))
+  return hit ? hit[1] : FAV_LABELS[0][1]
+}
+
+function favSubmenu() {
+  const cur = config.favAction || 'auto'
+  const items = FAV_LABELS.map(([v, label]) => ({
+    label,
+    type: 'radio',
+    checked: cur === v,
+    click: () => updateConfig({ favAction: v })
+  }))
+  items.push({ type: 'separator' })
+  // 上班帧原来只认峰谷；这里说明白：把它设成常用动作，就不再受时段限制
+  items.push({ label: '「坐桌前」不看峰谷，随时能看', enabled: false })
+  return items
+}
+
 function buildQuickMenu() {
   const send = (ch, payload) => {
     if (win && !win.isDestroyed()) { try { win.webContents.send(ch, payload) } catch { /* 忽略 */ } }
@@ -1916,6 +1962,9 @@ function buildQuickMenu() {
       { type: 'separator' },
       { label: '换皮套…', click: () => { send('ui:open-panel'); setTimeout(() => send('ui:open-skins'), 600) } }
     ] },
+    // 常用动作：只调权重，不锁死。加在右键菜单里而不是面板里 ——
+    // 面板一展开窗口就很大了，再加一行又要往上长一截，不值当。
+    { label: '常用动作（当前：' + favLabelOf(config.favAction) + '）', submenu: favSubmenu() },
     { type: 'separator' },
     ...agentMenuItems(),
     { type: 'separator' },

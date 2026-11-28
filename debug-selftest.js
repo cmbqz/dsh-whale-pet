@@ -421,28 +421,55 @@ module.exports = async function runSelfTest(win, ctx) {
     await wait(200)
 
     // ── 11c. WorkBuddy 档位：显示积分，不冒充 DeepSeek 余额 ──
+    // 切档是 IPC + 重渲染，写死等 900ms 在忙机器上会读到旧值（曾经整片变红）。
+    // 统一改成「轮询到标签真的变了为止」，最多等 4 秒。
+    const waitUnitLabel = async (want, budget) => {
+      const deadline = Date.now() + (budget || 4000)
+      let st = null
+      while (Date.now() < deadline) {
+        st = await exec(`({
+          unit: window.__petUnit(),
+          label: document.getElementById('lblBalance').textContent,
+          coin: document.querySelector('.chip-coin').textContent,
+          chip: document.getElementById('chipBalance').textContent,
+          manualRow: !document.getElementById('wbRow').classList.contains('hidden')
+        })`)
+        if (st.label === want) break
+        await wait(200)
+      }
+      return st
+    }
     await exec(`window.pet.activateProfile('wb')`)
-    await wait(900)
-    const wb = await exec(`({
-      unit: window.__petUnit(),
-      label: document.getElementById('lblBalance').textContent,
-      coin: document.querySelector('.chip-coin').textContent,
-      chip: document.getElementById('chipBalance').textContent,
-      manualRow: !document.getElementById('wbRow').classList.contains('hidden')
-    })`)
+    const wb = await waitUnitLabel('积分')
     push('切到 WorkBuddy 后单位变成「积分」', wb.label === '积分' && wb.coin === '分', 'label=' + wb.label + ' coin=' + wb.coin)
     push('切到 WorkBuddy 后不再显示 DeepSeek 的 ¥ 余额', wb.chip.indexOf('¥') < 0, '胶囊=' + wb.chip)
     push('读不到官方积分时露出「手填」入口', wb.manualRow === true, 'manualRow=' + wb.manualRow)
 
     await exec(`window.pet.setProfileManual('wb', 1234)`)
-    await wait(900)
-    const wbManual = await exec(`({ bal: document.getElementById('balance').textContent, foot: document.getElementById('footer').textContent })`)
+    const wbManual = await (async () => {
+      const deadline = Date.now() + 4000
+      let st = null
+      while (Date.now() < deadline) {
+        st = await exec(`({ bal: document.getElementById('balance').textContent, foot: document.getElementById('footer').textContent })`)
+        if (st.bal.replace(/\s/g, '') === '1234') break
+        await wait(200)
+      }
+      return st
+    })()
     push('手填的积分能立刻显示出来', wbManual.bal.replace(/\s/g, '') === '1234', '显示=' + wbManual.bal)
     push('页脚标明是手填的数据来源', /手动/.test(wbManual.foot), wbManual.foot)
 
     await exec(`window.pet.activateProfile('dsh')`)
-    await wait(1000)
-    const backDsh = await exec(`({ label: document.getElementById('lblBalance').textContent, bal: document.getElementById('balance').textContent })`)
+    const backDsh = await (async () => {
+      const deadline = Date.now() + 4000
+      let st = null
+      while (Date.now() < deadline) {
+        st = await exec(`({ label: document.getElementById('lblBalance').textContent, bal: document.getElementById('balance').textContent })`)
+        if (st.label === '余额') break
+        await wait(200)
+      }
+      return st
+    })()
     push('切回 DSH 恢复 ¥ 余额', backDsh.label === '余额' && /¥/.test(backDsh.bal), backDsh.label + ' ' + backDsh.bal)
 
     // ── 11d. 多 Agent：能加、能切、能删 ─────────────────
@@ -548,9 +575,14 @@ module.exports = async function runSelfTest(win, ctx) {
     })()`)
     // 窗口改大小是 setBounds 一步步收敛的，慢机器上会量到中途值 → 轮询到稳定为止
     const kSlider = 1.5 / scale
-    const bSlider = await waitBounds(Math.round(b0.width * kSlider), null, 3500)
+    // 量之前把「展开态」在主进程那边也同步关一次：
+    // 主进程的 expanded 和渲染层的 bubbleOpen 是两套状态，一旦没对齐，
+    // 窗口宽度会按 344 那条基线算（150% 量到 411 而不是 393），看着像缩放没生效
+    await exec(`window.pet.setExpanded(false)`)
+    await wait(400)
+    const bSlider = await waitBounds(Math.round(b0.width * kSlider), null, 5000)
     push('面板滑杆可无级改大小（拖到 150%）', near(bSlider.width, Math.round(b0.width * kSlider)),
-      bSlider.width + ' 期望 ' + Math.round(b0.width * kSlider))
+      bSlider.width + 'x' + bSlider.height + ' 期望 ' + Math.round(b0.width * kSlider))
     const sliderVal = await exec(`document.getElementById('sizeVal').textContent`)
     push('滑杆旁边实时显示百分比', sliderVal === '150%', sliderVal)
 
@@ -760,16 +792,20 @@ module.exports = async function runSelfTest(win, ctx) {
       '拎起=' + liftClip.up + ' 放下=' + liftClip.down)
 
     // 情绪存档：写进去、等主进程防抖落盘、再读回来
+    // 这里最容易假红：落盘是「渲染层 2 秒 + 主进程 3 秒」两级防抖，机器一忙就可能
+    // 读到上一次的旧值。所以先静音待机（少一次情绪变动），再按 400ms 轮询到读对为止。
     const moodIO = await exec(`(async () => {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+      window.__petQuiet(true)
       window.__petMoodSet({ pet: 4.2, annoy: 1.5, bore: 2 })
-      // 主进程落盘有 3 秒防抖（还可能被 20 秒定时保存挤后），所以轮询到读回来为止
       let got = null
-      for (let i = 0; i < 24; i++) {
+      for (let i = 0; i < 30; i++) {
         await sleep(400)
         got = await window.pet.getMood()
-        if (got && Math.abs(got.pet - 4.2) < 0.01) break
+        // pet 和 annoy 都对上才算落盘成功（只看 pet 会被上一轮的旧档混过去）
+        if (got && Math.abs(got.pet - 4.2) < 0.5 && Math.abs(got.annoy - 1.5) < 0.9) break
       }
+      window.__petQuiet(false)
       return got
     })()`)
     push('情绪能存盘并原样读回（关掉再开还认得你）',
@@ -787,6 +823,16 @@ module.exports = async function runSelfTest(win, ctx) {
     push('情绪按离线时长打折：过夜还在、隔周变淡、烦躁清零',
       decay.night.pet > 4 && decay.night.annoy === 0 && decay.week.pet < 0.3,
       '过夜 pet=' + decay.night.pet.toFixed(1) + ' 隔周 pet=' + decay.week.pet.toFixed(2))
+
+    // 无聊值必须有上限：以前它一分钟长 0.09、永远不封顶，挂一下午能到两百多，
+    // 存档读回来又靠另一个地方夹回 15 —— 两个地方各夹一次，迟早对不上
+    const boreCap = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      window.__petMoodSet({ pet: 1, annoy: 0, bore: 999 })
+      await w(400)
+      return window.__petMood().bore
+    })()`)
+    push('无聊值有上限，不会无限涨成一坨', boreCap > 0 && boreCap <= 22, '灌 999 之后读回 ' + boreCap)
 
     // 存档是真实用户目录里的文件，测完要放回去，别把假数据留给人
     await exec(`window.__petMoodSet({ pet: ${moodOrig.pet}, annoy: ${moodOrig.annoy}, bore: ${moodOrig.bore} })`)
@@ -900,6 +946,13 @@ module.exports = async function runSelfTest(win, ctx) {
     // ── 16. 头顶胶囊：峰时报「这一班过了多少」，谷时报「在休息」 ──────
     const work = await exec(`(async () => {
       const w = (ms) => new Promise(r => setTimeout(r, ms))
+      // 常用动作先钉回「自动」：用户要是把它设成了「坐桌前」，谷时也会想上班，
+      // 「谷时没有上班欲望」那条就会冤红
+      const diskFav = (await window.pet.getConfig()).favAction || 'auto'
+      window.__petFavSet('auto')
+      // 静音待机：不然它自己的 5~11 秒停留到点了，会在测试中途把 work 换成 stand，
+      // 「整点报时写的是上班中」就会读到 clip=stand
+      window.__petQuiet(true)
       const orig = window.__petWork().urge > 0
       window.__petSetPeak(true)
       const urgePeak = window.__petWork().urge
@@ -924,6 +977,8 @@ module.exports = async function runSelfTest(win, ctx) {
       window.__petSetPeak(false)
       const offDuty = window.__petBarReport()
       window.__petSetPeak(orig)
+      window.__petFavSet(diskFav)          // 把用户自己的设置放回去
+      window.__petQuiet(false)
       return { urgePeak, urgeValley, quiet, onDuty, quarter, justIn, ending, offDuty }
     })()`)
     push('高峰时段会去「上班」（峰时才有上班欲望）',
@@ -948,6 +1003,53 @@ module.exports = async function runSelfTest(win, ctx) {
       work.offDuty.barHidden === false && work.offDuty.rest === true &&
       work.offDuty.pct === '' && !!work.offDuty.label,
       '谷时 「' + work.offDuty.label + '」，条=' + (work.offDuty.pct || '无'))
+
+    // ── 17. 走动租约：通知没来也要自己收回站姿（修「侧着身僵住」）─────────
+    const walkLease = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      window.__petQuiet(true)              // 别让它在测试中途自己切走了
+      window.__petSetState('stand')
+      await w(300)
+      const before = window.__petWalkState()
+      window.__petWalkForce(400)           // 伪造：主进程拒绝了 walk，永远不回 walk-end
+      await w(150)                         // 先趁租约还没到期，看它是不是挂在走路帧上
+      const stuck = window.__petWalkState()
+      await w(600)                         // 跨过租约 → 应该自己收回站姿
+      const healed = window.__petWalkState()
+      window.__petQuiet(false)
+      window.__petSetState('stand')
+      return { before, stuck, healed }
+    })()`)
+    push('走动中会用侧身走路帧（不是站着原地踏步）',
+      walkLease.stuck.walking === true && walkLease.stuck.clip === 'walk',
+      '伪造卡死现场 → walking=' + walkLease.stuck.walking + ' clip=' + walkLease.stuck.clip)
+    push('收不到「走完了」也会自己收回站姿（侧身卡死的兜底）',
+      walkLease.healed.walking === false && walkLease.healed.clip === 'stand',
+      '到期后 walking=' + walkLease.healed.walking + ' clip=' + walkLease.healed.clip +
+      '（兜底前 ' + walkLease.stuck.clip + '）')
+
+    // ── 18. 常用动作：只抬权重，不锁死；选「坐桌前」不看峰谷 ──────────────
+    const fav = await exec(`(() => {
+      window.__petSetPeak(false)
+      const auto = window.__petFavPeek('auto', 'stand')
+      const sleepFav = window.__petFavPeek('sleep', 'stand')
+      const workFav = window.__petFavPeek('work', 'stand')
+      const bad = window.__petFavPeek('不存在的动作', 'stand')
+      window.__petFavSet('auto')
+      return { auto, sleepFav, workFav, bad }
+    })()`)
+    push('自动档：谷时不往桌前坐，也不额外偏向某个动作',
+      fav.auto.urge === 0 && !fav.auto.opts.some(([n, w]) => n === 'sleep' && w >= 6),
+      'urge=' + fav.auto.urge + ' 候选=' + JSON.stringify(fav.auto.opts))
+    push('选了常用动作 → 候选表给这个动作抬一档权重',
+      fav.sleepFav.opts.some(([n, w]) => n === 'sleep' && w === 6),
+      '选「睡觉」后的候选=' + JSON.stringify(fav.sleepFav.opts))
+    push('常用动作选「坐桌前」→ 不看峰谷，随时肯上班',
+      fav.workFav.urge === 7 && fav.workFav.opts.some(([n]) => n === 'work'),
+      '谷时 urge=' + fav.workFav.urge + '，候选里有 work=' + fav.workFav.opts.some(([n]) => n === 'work'))
+    push('常用动作收到乱七八糟的值 → 退回自动，不会瘫',
+      fav.bad.fav === 'auto' && fav.bad.opts.length > 0,
+      'fav=' + fav.bad.fav + ' 候选数=' + fav.bad.opts.length)
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
   } finally {

@@ -979,6 +979,12 @@ function petCenter() {
 let patStreak = 0, lastPatAt = 0
 let dirX = 1          // 当前朝向（瞬时切换，不做插值）
 let walking = false   // 此刻是不是真的在桌面上移动（决定放走路帧还是原地爬帧）
+// 走动的「租约」截止时间：只要 walking 为 true，就必须有个明确的结束点。
+// 起因是一个真 bug：主进程的 walkStart() 在面板展开时会直接 return（面板开着不
+// 让它乱跑），可渲染层这边已经把 walking 置成 true 了，而 walk-end 通知永远不会来。
+// 结果就是窗口不动、人一直挂在侧身走路帧上 —— 看起来像「侧着身僵在那儿」。
+// 做法是「谁置 true，谁负责到期」：兜个底，超时没收到通知就自己收回站姿。
+let walkDeadline = 0
 
 // 每个状态：停留多久（秒区间）、下一步可能去哪（带权重）
 // 2026-11-28 提高活跃度：站着的时间压短、爬行的权重抬上去，
@@ -1055,9 +1061,12 @@ function paintWorkBar(force) {
     const left = shift.end - Date.now()
     label = left > 0 && left <= 10 * 60000 ? bar.ending : bar.work
   }
-  // 不在「报时」的六秒窗口里就收起来；睡觉时也收（Zzz 已经在说同一件事）
+  // 不在「报时」的六秒窗口里就收起来；睡觉时也收（Zzz 已经在说同一件事）。
+  // 还有一条：非高峰却被你按「常用动作」派去上班时，别在它头顶写「周末休息」——
+  // 人明明坐在桌前，条子说它在休息，是自相矛盾。
   const showing = Date.now() < barShowUntil
-  workBar.classList.toggle('hidden', !showing || curClipName === 'sleep' || !label)
+  const deskAtValley = curState === 'work' && !shift.peak
+  workBar.classList.toggle('hidden', !showing || curClipName === 'sleep' || !label || deskAtValley)
   if (!label) return
   if (label !== barLabelCache) {
     workLabel.textContent = label
@@ -1078,18 +1087,38 @@ function syncWorkBarPos(clip) {
 }
 
 /** 该不该上班：高峰时段（工作日 9-12 / 14-18，不含法定节假日）它就上班。
- *  这是「跟真实峰谷价咬合」的那条线——别的桌宠没有这个东西。 */
+ *  这是「跟真实峰谷价咬合」的那条线——别的桌宠没有这个东西。
+ *  例外：你把「常用动作」选成了上班，那是你下的指令，不看峰谷，随时坐下去。 */
 function workUrge() {
-  return lastSnapshot && lastSnapshot.peak && artPoses.work ? 7 : 0
+  if (!artPoses.work) return 0
+  if (favAction() === 'work') return 7
+  return lastSnapshot && lastSnapshot.peak ? 7 : 0
 }
 
-/** 出下一个姿势时的候选表：高峰时段给站姿多开一个「去上班」的出口 */
+/** 用户选的「常用动作」。auto / stand / crawl / prone / supine / sleep / stretch / work */
+function favAction() {
+  const v = cfg && cfg.favAction
+  return (v && v !== 'auto' && POSES[v]) ? v : 'auto'
+}
+
+/** 常用动作的权重：比别的动作高一档，大部分时候会挑中它，但不是每回都挑
+ *  （真锁成单曲循环就成机器了，「经常」比「永远」耐看） */
+const FAV_WEIGHT = 6
+
+/** 出下一个姿势时的候选表：高峰时段给站姿多开一个「去上班」的出口，
+ *  再把「常用动作」抬一档权重 */
 function nextOptions(state) {
   const b = BEHAVIOR[state]
   if (!b) return [['stand', 1]]
-  let pairs = b.next
+  let pairs = b.next.slice()          // slice：不能把偏好写回 BEHAVIOR 里
   const urge = workUrge()
-  if (urge > 0 && state === 'stand') pairs = pairs.concat([['work', urge]])
+  if (urge > 0 && state === 'stand') pairs.push(['work', urge])
+  const fav = favAction()
+  if (fav !== 'auto' && fav !== state && POSES[fav]) {
+    const i = pairs.findIndex(([n]) => n === fav)
+    if (i >= 0) pairs[i] = [fav, Math.max(pairs[i][1], FAV_WEIGHT)]
+    else pairs.push([fav, FAV_WEIGHT])
+  }
   return pairs
 }
 
@@ -1104,12 +1133,16 @@ function nextOptions(state) {
 const mood = { pet: 0, annoy: 0, bore: 0, lastPetAt: 0, liftedAt: 0, struggled: false }
 let curMood = 'calm'
 
+const MOOD_BORE_MAX = 22      // 无聊值的上限。以前没有上限：挂着不理会，它一分钟长 0.09，
+                              // 挂一下午能到两百多，存档读回来还得靠 decayOffline 夹回 15 ——
+                              // 同一个量在两个地方各夹一次，迟早对不上
 function decayMood(dt) {
   mood.annoy = Math.max(0, mood.annoy - dt * 0.22)
   mood.pet = Math.max(0, mood.pet - dt * 0.05)
   const idleSec = (Date.now() - lastInteractAt) / 1000
-  if (idleSec > 90) mood.bore += dt * 0.03
-  else mood.bore = Math.max(0, mood.bore - dt * 0.06)
+  mood.bore += idleSec > 90 ? dt * 0.03 : -dt * 0.06
+  // 每帧都夹：不管它是涨上来的、还是从旧存档读进来的，都按同一个上限收口
+  mood.bore = Math.max(0, Math.min(MOOD_BORE_MAX, mood.bore))
 }
 
 function evalMood() {
@@ -1288,6 +1321,22 @@ function scheduleNext() {
   }, (lo + Math.random() * (hi - lo)) * 1000)
 }
 
+/** 开始走动：置 walking，同时记下「这趟走动的租约什么时候到期」 */
+function beginWalk(dir, ms) {
+  const dur = Math.max(600, Number(ms) || 2000)
+  walking = true
+  // 主进程到点会发 walk-end；兜底再宽 1.2 秒，只有「通知根本没来」时才会用到
+  walkDeadline = Date.now() + dur + 1200
+  try { window.pet.walk(dir, dur) } catch { /* 忽略 */ }
+}
+
+/** 停止走动：状态和租约一起清。notify=false 用于「主进程已经说完」的回调里，避免回声 */
+function stopWalking(notify) {
+  walking = false
+  walkDeadline = 0
+  if (notify !== false) { try { window.pet.walkStop() } catch { /* 忽略 */ } }
+}
+
 /** 切换姿势。带过渡、带音效、带一句理由 */
 function enterState(name, withLine) {
   if (!POSES[name]) return
@@ -1309,20 +1358,16 @@ function enterState(name, withLine) {
     // 走动时长要盖住整个 crawl 停留期（7~12 秒），否则走一半就停下「站着爬」，
     // 看起来像卡住了 —— 这也是之前「没看到它爬」的一半原因。
     walking = false
-    if (cfg.roam !== false && !bubbleOpen) {
-      walking = true
-      window.pet.walk(dir, 7200 + Math.random() * 4200)
-    }
+    walkDeadline = 0
+    if (cfg.roam !== false && !bubbleOpen) beginWalk(dir, 7200 + Math.random() * 4200)
     sound.crawl()
   } else if (from === 'crawl') {
-    walking = false
-    window.pet.walkStop()
+    stopWalking()
   }
 
   // 上班 = 坐在桌前不挪窝。走动中直接坐下会「坐着滑走」，必须先停窗
   if (name === 'work' && walking) {
-    walking = false
-    window.pet.walkStop()
+    stopWalking()
   }
 
   if (name === 'prone' || name === 'supine' || name === 'sleep') sound.plop()
@@ -1756,7 +1801,10 @@ function frameStep(now) {
   //     放在这里每帧校正，是因为 enterState 里先 setPose 再改 walking，
   //     单靠那一次 setClip 会用到上一帧的旧值。
   // 帧组要跟着「走到哪边 / 有没有被拎起来」实时换，不能只在 enterState 时算一次
+  // 同时做走动租约的兜底：超时还没收到 walk-end（面板展开时主进程会直接拒绝
+  // walkStart，通知就永远不会来），就地收回站姿，别让它一直侧着身僵在那儿。
   {
+    if (walking && walkDeadline && Date.now() > walkDeadline) stopWalking()
     const want = clipForState(curState)
     if (want !== curClipName && skinClips[want]) setClip(want)
   }
@@ -3034,16 +3082,17 @@ window.pet.onCursor((p) => {
 
 // 走到显示器边缘 → 转身往回走，别贴着边不动
 window.pet.onWalkEnd((info) => {
-  // 窗口停了就是「没在移动」了，帧要从侧身走路换回原地爬
+  // 窗口停了就是「没在移动」了，帧要从侧身走路换回原地爬。
+  // notify=false：主进程刚说完，不用再回它一句 walk-stop。
   walking = false
+  walkDeadline = 0
   if (info && info.edge && curState === 'crawl') {
     setTimeout(() => {
       if (curState === 'crawl' && !bubbleOpen && cfg.roam !== false) {
         // 往屏幕里侧走：贴到哪边就往反方向爬
         const midX = Math.round((screen.availWidth || window.screen.width) / 2)
         crawlDir = (window.screenX + 130) > midX ? -1 : 1
-        walking = true
-        window.pet.walk(crawlDir, 2000 + Math.random() * 2200)
+        beginWalk(crawlDir, 2000 + Math.random() * 2200)
       }
     }, 600)
   }
@@ -3054,8 +3103,7 @@ window.pet.onWalkEnd((info) => {
 window.pet.onDo((what) => {
   if (what === 'walk') {
     // 先停一下再走：正在走的时候重复调 walk 会被 walkStart 的防重入挡掉
-    window.pet.walkStop()
-    walking = false
+    stopWalking()
     setTimeout(() => {
       crawlDir = Math.random() < 0.5 ? -1 : 1
       enterState('crawl', true)
@@ -3362,6 +3410,32 @@ window.__petCenter = petCenter
 window.__petCursorLock = (v) => { cursorLocked = !!v; return cursorLocked }
 // 自检用：往弹簧里灌一个极端冲量，验证安全阀真的会拦住（复现「压成一坨」那条路）
 window.__petPoseKick = (sqY, sqX) => { V.sqY += sqY; V.sqX += sqX; return { vSqY: V.sqY, vSqX: V.sqX } }
+// 自检用：走动的状态与租约（验「通知没来也会自己收回站姿」）
+window.__petWalkState = () => ({
+  walking,
+  left: walkDeadline ? Math.max(0, Math.round(walkDeadline - Date.now())) : 0,
+  clip: curClipName,
+  state: curState
+})
+// 自检用：伪造一次「已经开始走、但永远收不到 walk-end」的卡死现场
+window.__petWalkForce = (ms) => {
+  walking = true
+  walkDeadline = Date.now() + Math.max(1, Number(ms) || 60)
+  return window.__petWalkState()
+}
+// 自检用：不改磁盘配置，只看「选了某个常用动作」之后的候选权重和上班意愿
+window.__petFavPeek = (v, state) => {
+  const saved = cfg.favAction
+  cfg = { ...cfg, favAction: v }
+  const opts = nextOptions(state || 'stand')
+  const urge = workUrge()
+  const fav = favAction()
+  cfg = { ...cfg, favAction: saved }
+  return { fav, opts, urge }
+}
+// 自检用：只在内存里钉住当前的常用动作（不写盘），让「谷时不该有上班欲望」
+// 这类断言不会因为用户自己把常用动作设成了「坐桌前」而变红
+window.__petFavSet = (v) => { cfg = { ...cfg, favAction: v || 'auto' }; return favAction() }
 // 自检要看情绪存档能不能往返，以及离线衰减算得对不对
 window.__petMoodSet = (m) => {
   mood.pet = Number(m && m.pet) || 0
