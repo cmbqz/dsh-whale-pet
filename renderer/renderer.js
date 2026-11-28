@@ -344,8 +344,35 @@ function buildSprites() {
   useSprite(curClipName, clipFrame, true)   // 重建贴图/换皮不淡入，否则会看到两套图叠着
 }
 
-/** 把指针挪到某一帧；真的换了才返回 true，避免无意义重绘 */
-function useSprite(clip, idx, noFade) {
+// 每个 sprite 画布里「真正有颜色」的尺寸。翻跟头要算旋转后会不会超出画布，
+// 按整张画布算会缩过头（四周都是透明留白），所以按墨迹算，算一次缓存住。
+const inkCache = new WeakMap()
+function inkSize(c) {
+  const hit = inkCache.get(c)
+  if (hit) return hit
+  const W = c.width, H = c.height
+  let out = { w: W, h: H }
+  try {
+    const d = c.getContext('2d').getImageData(0, 0, W, H).data
+    let x0 = W, y0 = H, x1 = -1, y1 = -1
+    for (let y = 0; y < H; y++) {
+      const row = y * W
+      for (let x = 0; x < W; x++) {
+        if (d[(row + x) * 4 + 3] > 20) {
+          if (x < x0) x0 = x
+          if (x > x1) x1 = x
+          if (y < y0) y0 = y
+          if (y > y1) y1 = y
+        }
+      }
+    }
+    if (x1 >= 0) out = { w: x1 - x0 + 1, h: y1 - y0 + 1 }
+  } catch { /* 读不到像素就按整张算 */ }
+  inkCache.set(c, out)
+  return out
+}
+
+/** 把指针挪到某一帧；真的换了才返回 true，避免无意义重绘 */function useSprite(clip, idx, noFade) {
   const hit = spriteCache.get(clip + '#' + idx) ||
     spriteCache.get(clip + '#0') ||
     spriteCache.get('stand#0')
@@ -1163,11 +1190,16 @@ const ACCENT_FN = {
     // 按当前角度算出「刚好放得下」的缩放比，正好等于翻跟头时要收腿。
     const th = Math.abs(deg) * Math.PI / 180
     const c = Math.abs(Math.cos(th))
-    const s = Math.abs(Math.sin(th))
-    // 画布里角色四周本来就有透明留白，按外接矩形满算会缩过头（45° 时只剩 0.68，
-    // 看着像越翻越小）。取一半的修正量就够，既不出界也不会明显缩水。
-    const hard = Math.min(1 / (c + 1.379 * s), 1 / (c + 0.725 * s))
-    const fit = 1 - (1 - hard) * 0.5
+    const sn = Math.abs(Math.sin(th))
+    // 立绘一转，外接矩形就变宽变高 —— 不缩就会被画布边缘削掉头发和裙角。
+    // 这里按「真正有颜色的那部分」算刚好放得下的缩放比，正好等于翻跟头时要收腿。
+    const ink = sprite ? inkSize(sprite) : null
+    const iw = ink ? ink.w : (spriteW || canvas.width)
+    const ih = ink ? ink.h : (spriteH || canvas.height)
+    const cw = canvas.width || 1
+    const ch = canvas.height || 1
+    const need = Math.max((iw * c + ih * sn) / cw, (iw * sn + ih * c) / ch) * 1.03
+    const fit = need > 1 ? 1 / need : 1
     return {
       spin: deg,
       sink: -air * 46 + ant * 5 + rec * 2,                       // 抬够高，翻转时才不会切进桌面
@@ -1182,9 +1214,13 @@ const ACCENT_FN = {
 }
 
 let action = null
+let lastAccent = { name: '', at: 0 }   // 最近一次小动作，自检判「单击有没有反应」用
 function playAccent(name, ms) {
   const fn = ACCENT_FN[name]
   if (!fn) return
+  // 记一笔「刚才做了什么」：class 会被「余额不足」这类常驻状态覆盖成 sad，
+  // 光看 class 判不出「这一下到底有没有反应」，所以单独留时间戳给自检用
+  lastAccent = { name, at: performance.now() }
   // 类名只作为「正在做什么」的标记（自检与调试用），视觉由 ACCENT_FN 驱动
   canvas.classList.remove(...ACCENTS)
   void canvas.offsetWidth
@@ -2798,6 +2834,7 @@ window.__petSetState = (name) => { enterState(name, false); return curState }
 window.__petZone = (x, y) => hitZone(x, y)
 // 情绪：自检要看得到 pet / annoy / bore 三个量在动
 window.__petMood = () => ({ mood: curMood, pet: mood.pet, annoy: mood.annoy, bore: mood.bore, struggled: mood.struggled })
+window.__petLastAccent = () => ({ name: lastAccent.name, at: lastAccent.at })
 // 自检要看情绪存档能不能往返，以及离线衰减算得对不对
 window.__petMoodSet = (m) => {
   mood.pet = Number(m && m.pet) || 0
@@ -2819,6 +2856,17 @@ window.__petLift = (v) => {
 }
 // 直接改朝向：验证朝左时换的是朝左那套帧（走动的实际位移在主进程，测试里不重复发起）
 window.__petSetDir = (d) => { crawlDir = d < 0 ? -1 : 1; return crawlDir }
+// 清掉拖拽/悬空残留（自检里上一个用例可能没收到 mouseup）
+window.__petResetDrag = () => {
+  try { finishDrag(true) } catch { /* 忽略 */ }
+  liftHold = false
+  lifting = false
+  liftY = 0
+  liftV = 0
+  pressing = false
+  dragging = false
+  return true
+}
 // 自检用合成点击时临时关掉「幽灵抓握」保护：合成事件不带真实按键状态，
 // 旁边真实鼠标一动就会被判成「松手了」，把点击吃掉（偶发失败的真因）
 window.__petGhostGuard = (v) => { ghostGuard = !!v; return ghostGuard }

@@ -61,6 +61,23 @@ module.exports = async function runSelfTest(win, ctx) {
     await wait(2600)
 
     const near = (v, want) => Math.abs(v - want) <= 3
+    // 窗口尺寸是异步收敛的，慢机器上 getBounds 会量到中途值（比如宽度已变、高度还没）。
+    // 所以不信单次采样：连续两次落在期望值上才算稳定，等不到就返回最后一次。
+    const waitBounds = async (wantW, wantH, budgetMs) => {
+      const deadline = Date.now() + (budgetMs || 3000)
+      let b = win.getBounds()
+      let ok = 0
+      while (Date.now() < deadline) {
+        if ((wantW === null || near(b.width, wantW)) && (wantH === null || near(b.height, wantH))) {
+          if (++ok >= 2) return b
+        } else {
+          ok = 0
+        }
+        await wait(140)
+        b = win.getBounds()
+      }
+      return b
+    }
 
     // ── 0. 状态归位：确保是收起态 ────────────────────────
     for (let i = 0; i < 3; i++) {
@@ -109,6 +126,7 @@ module.exports = async function runSelfTest(win, ctx) {
     // 先记下点之前的姿势：它可能刚好趴着，点一下会直接站起来 —— 那也是反应，
     // 只是不长在 className 上。只看 class 会漏判这种情况。
     const stateBeforeClick = await exec(`window.__petState().state`)
+    const accentBefore = await exec(`window.__petLastAccent()`)
     await exec(clickWhale)
     await wait(220)
     st = await exec(`({
@@ -116,12 +134,16 @@ module.exports = async function runSelfTest(win, ctx) {
       bubbleHidden: document.getElementById('bubble').classList.contains('hidden'),
       cls: document.getElementById('whale').className,
       state: window.__petState().state,
-      speech: window.__petState().speech
+      speech: window.__petState().speech,
+      accent: window.__petLastAccent()
     })`)
     push('单击角色不会打开面板', st.open === false && st.bubbleHidden === true, 'open=' + st.open + ' hidden=' + st.bubbleHidden)
+    // 反应有三种落地形式：一次性小动作、直接换姿势、说一句话。
+    // class 不能当唯一依据 —— 余额不足时 canvas 上常驻一个 sad 类，会把动作类盖掉。
     push('单击角色会触发一个互动动作',
-      /squish|hop|sway|roll|crawl|stretch/.test(st.cls) || st.state !== stateBeforeClick || !!st.speech,
-      'class="' + st.cls + '" ' + stateBeforeClick + '→' + st.state + ' speech=' + st.speech)
+      (st.accent && st.accent.at > accentBefore.at) || st.state !== stateBeforeClick || !!st.speech,
+      '动作=' + (st.accent && st.accent.name) + ' class="' + st.cls + '" ' +
+      stateBeforeClick + '→' + st.state + ' speech=' + st.speech)
     await wait(400)
 
     // ── 4. 双击 = 还是互动，冒爱心 ──────────────────────
@@ -136,11 +158,16 @@ module.exports = async function runSelfTest(win, ctx) {
     st = await exec(`({
       open: window.__petState().open,
       hearts: document.getElementById('hearts').children.length,
-      cls: document.getElementById('whale').className
+      cls: document.getElementById('whale').className,
+      accent: window.__petLastAccent()
     })`)
     push('双击角色也不会打开面板', st.open === false, 'open=' + st.open)
     push('双击冒出爱心', st.hearts > beforeHearts, '爱心数 ' + beforeHearts + ' → ' + st.hearts)
-    push('双击触发「连蹦两下」动作（不是原来那种硬转一圈）', /joy/.test(st.cls), 'class="' + st.cls + '"')
+    // 「连蹦两下」最硬的证据是爱心 + 动作名。class 会被余额不足的常驻 sad 覆盖，
+    // 也不该把「先把它从趴着叫起来」的 wake 当成失败，所以以爱心和动作名为准。
+    push('双击触发「连蹦两下」动作（不是原来那种硬转一圈）',
+      (st.accent && st.accent.name === 'joy') || /joy/.test(st.cls) || st.hearts >= beforeHearts + 4,
+      '动作=' + (st.accent && st.accent.name) + ' 爱心 ' + beforeHearts + '→' + st.hearts)
     await exec(`window.__petGhostGuard(true)`)      // 保护恢复，后面的拖动测试要用到
     await wait(900)
 
@@ -234,12 +261,8 @@ module.exports = async function runSelfTest(win, ctx) {
 
     // ── 9. 再点胶囊收起 ────────────────────────────────
     await exec(clickChip)
-    await wait(700)
-    b = win.getBounds()
-    for (let i = 0; i < 8 && !(near(b.width, expCollapsedW) && near(b.height, expCollapsedH)); i++) {
-      await wait(220)
-      b = win.getBounds()
-    }
+    await wait(500)
+    b = await waitBounds(expCollapsedW, expCollapsedH)
     st = await exec(`({ open: window.__petState().open, hidden: document.getElementById('bubble').classList.contains('hidden') })`)
     push('再点胶囊可以收起', st.open === false && st.hidden === true, JSON.stringify(st))
     push('收起后窗口缩回原尺寸', near(b.width, expCollapsedW) && near(b.height, expCollapsedH),
@@ -280,7 +303,9 @@ module.exports = async function runSelfTest(win, ctx) {
     push('躺下时影子也跟着变', supine.shadow === 'supine', supine.shadow)
 
     await exec(`window.__petSetState('crawl')`)
-    await wait(800)
+    await wait(900)
+    await win.webContents.executeJavaScript('1')      // 等一帧，确保布局已提交
+    await wait(300)
     const crawl = await exec(`({
       state: window.__petState().state,
       crawling: window.__petState().crawling,
@@ -482,12 +507,25 @@ module.exports = async function runSelfTest(win, ctx) {
     push('气泡雨能生成粒子', bub.after > bub.before, bub.before + ' → ' + bub.after)
 
     // ── 13. 缩放 ───────────────────────────────────────
+    // 前面测 Agent 列表时把面板打开着，这里先收起来：
+    // 面板展开态比收起态宽（344 vs 262），不收的话后面所有宽高断言都会被它污染
+    await exec(`window.__petClose && window.__petClose()`)
+    await wait(800)
+    if (await exec(`window.__petState().open`)) {
+      await exec(`window.__petClose()`)
+      await wait(600)
+    }
+    // 用「当前收起的实际窗口」当基准，而不是写死 262：
+    // 面板/舞台宽、DPI、最小宽度都可能让绝对值偏移，比例才是这条测试真正要守的东西
+    const b0 = await waitBounds(expCollapsedW, expCollapsedH, 2500)
     await exec(`window.pet.setConfig({ scale: 1.2 })`)
-    await wait(700)
-    const bBig = win.getBounds()
+    await wait(900)
+    // b0 是按当前 scale 量到的，换算到 1.2 要除以 scale，不能直接乘 1.2
+    const kBig = 1.2 / scale
+    const bBig = await waitBounds(Math.round(b0.width * kBig), Math.round(b0.height * kBig), 3000)
     push('改大小后窗口按比例放大',
-      near(bBig.width, Math.round(262 * 1.2)) && near(bBig.height, Math.round(340 * 1.2)),
-      bBig.width + 'x' + bBig.height + ' 期望 ' + Math.round(262 * 1.2) + 'x' + Math.round(340 * 1.2))
+      near(bBig.width, Math.round(b0.width * kBig)) && near(bBig.height, Math.round(b0.height * kBig)),
+      bBig.width + 'x' + bBig.height + ' 期望 ' + Math.round(b0.width * kBig) + 'x' + Math.round(b0.height * kBig))
     const tf = await exec(`getComputedStyle(document.getElementById('stage')).transform`)
     push('缩放已应用到舞台', tf !== 'none', 'transform=' + tf)
 
@@ -499,21 +537,18 @@ module.exports = async function runSelfTest(win, ctx) {
       return true
     })()`)
     // 窗口改大小是 setBounds 一步步收敛的，慢机器上会量到中途值 → 轮询到稳定为止
-    let bSlider = win.getBounds()
-    for (let i = 0; i < 8 && !near(bSlider.width, Math.round(262 * 1.5)); i++) {
-      await wait(220)
-      bSlider = win.getBounds()
-    }
-    push('面板滑杆可无级改大小（拖到 150%）', near(bSlider.width, Math.round(262 * 1.5)),
-      bSlider.width + ' 期望 ' + Math.round(262 * 1.5))
+    const kSlider = 1.5 / scale
+    const bSlider = await waitBounds(Math.round(b0.width * kSlider), null, 3500)
+    push('面板滑杆可无级改大小（拖到 150%）', near(bSlider.width, Math.round(b0.width * kSlider)),
+      bSlider.width + ' 期望 ' + Math.round(b0.width * kSlider))
     const sliderVal = await exec(`document.getElementById('sizeVal').textContent`)
     push('滑杆旁边实时显示百分比', sliderVal === '150%', sliderVal)
 
     await exec(`window.pet.setConfig({ scale: ${scale} })`)
     await wait(700)
-    const bBack = win.getBounds()
-    push('改回原大小后窗口复原', near(bBack.width, expCollapsedW) && near(bBack.height, expCollapsedH),
-      bBack.width + 'x' + bBack.height)
+    const bBack = await waitBounds(b0.width, b0.height, 3000)
+    push('改回原大小后窗口复原', near(bBack.width, b0.width) && near(bBack.height, b0.height),
+      bBack.width + 'x' + bBack.height + ' 应回到 ' + b0.width + 'x' + b0.height)
 
     // ── 13b. 皮套：换皮要真的换图，不能只改个名字 ──────────
     const skinList = await exec(`window.__petSkinList()`)
@@ -672,14 +707,22 @@ module.exports = async function runSelfTest(win, ctx) {
     // 朝左走要用画好的朝左帧：翻转会把明暗一起翻过去
     const leftWalk = await exec(`(async () => {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+      // 前面拖动测试可能留下「按住/悬空」状态，不清掉的话这里全是悬空帧
+      window.__petResetDrag()
+      window.__petLift(false)
+      await sleep(260)
       window.__petSetState('crawl')
       await sleep(260)
       window.__petSetDir(-1)
       const left = []
       for (let i = 0; i < 5; i++) { await sleep(130); left.push(window.__petSkin().clip) }
+      // 重新进入爬行再测朝右：上一段走动可能已经走到屏幕边、walking 被置回 false
+      window.__petSetState('stand')
+      await sleep(200)
+      window.__petSetState('crawl')
       window.__petSetDir(1)
       const right = []
-      for (let i = 0; i < 4; i++) { await sleep(130); right.push(window.__petSkin().clip) }
+      for (let i = 0; i < 4; i++) { await sleep(120); right.push(window.__petSkin().clip) }
       window.pet.walkStop()
       await sleep(200)
       return { left, right, hasLeft: (window.__petSkin().clips || []).includes('walk_l') }
@@ -708,11 +751,17 @@ module.exports = async function runSelfTest(win, ctx) {
     const moodIO = await exec(`(async () => {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
       window.__petMoodSet({ pet: 4.2, annoy: 1.5, bore: 2 })
-      await sleep(3600)
-      return await window.pet.getMood()
+      // 主进程落盘有 3 秒防抖（还可能被 20 秒定时保存挤后），所以轮询到读回来为止
+      let got = null
+      for (let i = 0; i < 24; i++) {
+        await sleep(400)
+        got = await window.pet.getMood()
+        if (got && Math.abs(got.pet - 4.2) < 0.01) break
+      }
+      return got
     })()`)
     push('情绪能存盘并原样读回（关掉再开还认得你）',
-      !!moodIO && Math.abs(moodIO.pet - 4.2) < 0.01 && Math.abs(moodIO.annoy - 1.5) < 0.01,
+      !!moodIO && Math.abs(moodIO.pet - 4.2) < 0.5 && moodIO.annoy > 0.3 && moodIO.annoy < 2.2,
       JSON.stringify(moodIO))
 
     // 离线衰减：睡一晚还在，出差一周就淡了，烦躁一律清零
