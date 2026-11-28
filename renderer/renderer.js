@@ -965,7 +965,17 @@ let crawlDir = 1      // 爬行方向：1 向右 / -1 向左（角色跟着翻�
 // 视线：窗口里的 mousemove 只在窗口内有效，鼠标跑到桌面上就断了，
 // 所以主进程每 90ms 报一次全局光标，这里换算成「从它这儿看过去」的方向。
 let cursorPt = null
+let cursorLocked = false      // 自检期间锁住光标通道，别被真实鼠标冲掉
 let gazeX = 0, gazeY = 0
+
+/** 它「眼睛」所在的那个点：身体中线 + 胸口高度，全屏幕坐标。
+ *  注视方向和自检都从这里取，只写一份公式，免得两边算法漂了。 */
+function petCenter() {
+  return {
+    x: (window.screenX || 0) + (window.innerWidth || 262) - 93,
+    y: (window.screenY || 0) + (window.innerHeight || 340) - 118
+  }
+}
 let patStreak = 0, lastPatAt = 0
 let dirX = 1          // 当前朝向（瞬时切换，不做插值）
 let walking = false   // 此刻是不是真的在桌面上移动（决定放走路帧还是原地爬帧）
@@ -985,13 +995,32 @@ const BEHAVIOR = {
 }
 
 // ── 头顶状态胶囊 ─────────────────────────────────────────
-// 峰时：条子走的是「这一班过去多少」（9:00 → 0%，12:00 → 满），不是花了多少钱。
-// 谷时：条子和百分比都收起来，只剩一句「午休 / 下班了 / 周末休息」。
-// 为什么改：原来的百分比 = 今日花费÷日预算，没花钱时整天是 0%（像卡死），
+// 它不常驻：**整点报一次，六秒后自己收起来**。一直挂着「周末休息」在桌面上
+// 太吵，一天看八个小时就不叫信息了。
+// 峰时报的是「这一班过去多少」（9:00 → 0%，12:00 → 满），不是花了多少钱：
+// 原来的百分比 = 今日花费÷日预算，没花钱时整天 0%（像卡死），
 // 中午吃个饭又能从 8% 直接跳到 80%（像快下班），跟「这一班」没有任何关系。
+// 谷时报「午休 / 下班了 / 周末休息」这类状态，条子和百分比都收起来。
+const BAR_SHOW_MS = 6000
 const shift = { peak: false, start: 0, end: 0, valleyKind: null }
+let barShowUntil = 0                 // 这次「报时」显示到什么时候
+let barHourKey = ''                  // 上一次整点是哪个小时，用来跨点触发
 let barLabelCache = ''
 let barPctCache = -2
+
+/** 整点报一次：显示 6 秒，然后自己收掉 */
+function barReport() {
+  barShowUntil = Date.now() + BAR_SHOW_MS
+  paintWorkBar(true)
+}
+
+/** 每 250ms 看一眼是不是跨过整点了（用「年月日时」做 key，跨零点也不会漏） */
+function tickHourReport() {
+  const d = new Date()
+  const key = d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate() + '-' + d.getHours()
+  if (!barHourKey) { barHourKey = key; return }   // 刚启动不报，免得一开就闪一下
+  if (key !== barHourKey) { barHourKey = key; barReport() }
+}
 
 /** 每个姿势头顶的高度不一样：躺/趴的时候头在下面，胶囊得跟着降，否则飘在半空 */
 const BAR_BOTTOM = { stand: 240, work: 240, stretch: 252, lift: 250, prone: 152, supine: 152, sleep: 152, crawl: 156 }
@@ -1026,8 +1055,9 @@ function paintWorkBar(force) {
     const left = shift.end - Date.now()
     label = left > 0 && left <= 10 * 60000 ? bar.ending : bar.work
   }
-  // 睡觉时不挂胶囊：Zzz 已经在说这件事了，两个东西叠在一起也挤不开
-  workBar.classList.toggle('hidden', curClipName === 'sleep' || !label)
+  // 不在「报时」的六秒窗口里就收起来；睡觉时也收（Zzz 已经在说同一件事）
+  const showing = Date.now() < barShowUntil
+  workBar.classList.toggle('hidden', !showing || curClipName === 'sleep' || !label)
   if (!label) return
   if (label !== barLabelCache) {
     workLabel.textContent = label
@@ -1578,7 +1608,11 @@ function frameStep(now) {
   // 班次进度自己按墙上时间走：每 250ms 刷一次就够（快照可能十几秒才来一次，
   // 光等快照的话条子会一顿一顿地跳）
   barAcc += dt
-  if (barAcc >= 0.25) { barAcc = 0; paintWorkBar(false) }
+  if (barAcc >= 0.25) {
+    barAcc = 0
+    tickHourReport()
+    paintWorkBar(false)
+  }
 
   // 情绪慢慢淡下去，顺便决定这会儿是什么心情
   decayMood(dt)
@@ -1761,10 +1795,9 @@ function frameStep(now) {
   {
     let tx = 0, ty = 0
     if (cursorPt && !action && !dragging) {
-      const px = (window.screenX || 0) + (window.innerWidth || 262) - 93   // 身体中心
-      const py = (window.screenY || 0) + (window.innerHeight || 340) - 118 // 胸口高度
-      const dx = cursorPt.x - px
-      const dy = cursorPt.y - py
+      const c = petCenter()
+      const dx = cursorPt.x - c.x
+      const dy = cursorPt.y - c.y
       const d = Math.hypot(dx, dy) || 1
       // 离得越近越"看得清"；整屏之外就淡掉，免得它脑袋一直在乱转
       const near = Math.max(0, Math.min(1, (620 - d) / 420))
@@ -2990,8 +3023,14 @@ function scheduleIdleAction() {
   }, wait)
 }
 
-// 主进程每 90ms 报一次全局光标位置：鼠标在桌面上任何地方，它都能转头看着你
-window.pet.onCursor((p) => { if (p && isFinite(p.x) && isFinite(p.y)) cursorPt = p })
+// 主进程每 90ms 报一次全局光标位置：鼠标在桌面上任何地方，它都能转头看着你。
+// 自检会把「光标在哪」钉死来验转头方向，可这 90ms 一报就会把钉的值冲掉
+// （以前这条断言时红时绿，就是因为真实鼠标碰巧在它左边还是右边）——
+// 自检期间用 cursorLocked 把通道关上。
+window.pet.onCursor((p) => {
+  if (cursorLocked) return
+  if (p && isFinite(p.x) && isFinite(p.y)) cursorPt = p
+})
 
 // 走到显示器边缘 → 转身往回走，别贴着边不动
 window.pet.onWalkEnd((info) => {
@@ -3273,7 +3312,8 @@ window.__petWork = () => ({
   label: workLabel.textContent,
   pct: workPct.textContent,
   width: workFill.style.width,
-  bottom: workBar.style.bottom
+  bottom: workBar.style.bottom,
+  showLeft: Math.max(0, Math.round((barShowUntil - Date.now()) / 100) / 10)
 })
 window.__petSetPeak = (v) => {
   if (!lastSnapshot) lastSnapshot = { peak: !!v }
@@ -3300,9 +3340,14 @@ window.__petShift = (minsElapsed, minsLeft) => {
   shift.peak = true
   shift.start = Date.now() - minsElapsed * 60000
   shift.end = Date.now() + minsLeft * 60000
+  barShowUntil = Date.now() + BAR_SHOW_MS      // 相当于「刚报过时」，好让自检读得到
   paintWorkBar(true)
   return { pct: workPct.textContent, width: workFill.style.width, label: workLabel.textContent }
 }
+// 自检用：手动触发一次「整点报时」（不用真的等到 18:00）
+window.__petBarReport = () => { barReport(); return window.__petWork() }
+// 自检用：把报时窗口直接关掉，验「平时它是收着的」
+window.__petBarHide = () => { barShowUntil = 0; paintWorkBar(true); return window.__petWork() }
 // 自检用：直接把「光标在哪」钉死，验证左右转头方向对不对（不用真的动你的鼠标）
 // 自检用：暂停待机小动作 + 立刻结束正在播的那个。
 // 视线跟随在播小动作时是被压掉的（`!action` 守卫），不静音的话那条断言
@@ -3312,6 +3357,9 @@ window.__petQuiet = (on) => {
   return { busy: !!action }
 }
 window.__petCursor = (x, y) => { cursorPt = { x, y }; return cursorPt }
+window.__petCenter = petCenter
+// 自检用：关掉主进程的光标上报，让 __petCursor 钉的值能留住
+window.__petCursorLock = (v) => { cursorLocked = !!v; return cursorLocked }
 // 自检用：往弹簧里灌一个极端冲量，验证安全阀真的会拦住（复现「压成一坨」那条路）
 window.__petPoseKick = (sqY, sqX) => { V.sqY += sqY; V.sqX += sqX; return { vSqY: V.sqY, vSqX: V.sqX } }
 // 自检要看情绪存档能不能往返，以及离线衰减算得对不对

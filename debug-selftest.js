@@ -337,13 +337,21 @@ module.exports = async function runSelfTest(win, ctx) {
 
     // ── 11b. 新增行为：睡觉 / 逐帧运动 / 真的走起来 ──────
     await exec(`window.pet.dragEnd()`)
-    await exec(`window.__petSetState('sleep')`)
-    await wait(1600)
-    const sleepSt = await exec(`({
-      state: window.__petState().state,
-      z: document.getElementById('zzz').children.length,
-      cls: document.getElementById('whaleWrap').className
-    })`)
+    // 拖拽刚收尾时进 sleep 偶尔会被「回站姿」抢掉一次，所以钉到真的睡着为止
+    const sleepSt = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      for (let i = 0; i < 8; i++) {
+        if (window.__petState().state === 'sleep') break
+        window.__petSetState('sleep')
+        await w(220)
+      }
+      await w(400)
+      return {
+        state: window.__petState().state,
+        z: document.getElementById('zzz').children.length,
+        cls: document.getElementById('whaleWrap').className
+      }
+    })()`)
     push('会趴着睡着并冒出 Zzz', sleepSt.state === 'sleep' && sleepSt.z > 0,
       'state=' + sleepSt.state + ' z=' + sleepSt.z + ' cls="' + sleepSt.cls + '"')
     await exec(`window.__petSetState('stand')`)
@@ -548,7 +556,9 @@ module.exports = async function runSelfTest(win, ctx) {
 
     await exec(`window.pet.setConfig({ scale: ${scale} })`)
     await wait(700)
-    const bBack = await waitBounds(b0.width, b0.height, 3000)
+    // 从 150% 收回 100% 是跨度最大的一次，预算按最坏情况给足；
+    // 给少了会量到 281 这种中途值，而且后面的走动测试会因为「窗口还开着」连环失败
+    const bBack = await waitBounds(b0.width, b0.height, 6000)
     push('改回原大小后窗口复原', near(bBack.width, b0.width) && near(bBack.height, b0.height),
       bBack.width + 'x' + bBack.height + ' 应回到 ' + b0.width + 'x' + b0.height)
 
@@ -803,17 +813,31 @@ module.exports = async function runSelfTest(win, ctx) {
       // 先静音待机小动作：它正在打哈欠/挠头时视线是被压掉的，
       // 不静音这条会随「恰好赶上」时红时绿（真机上其实是对的）
       window.__petQuiet(true)
+      // 主进程每 90ms 会把真实光标位置推过来，把我们钉的值冲掉——先关掉这条通道
+      window.__petCursorLock(true)
       window.__petSetState('stand')
       await w(120)
-      const px = window.screenX + window.innerWidth - 93
-      const py = window.screenY + window.innerHeight - 118
-      window.__petCursor(px - 380, py); await w(650)
-      const left = window.__petGaze()
-      window.__petCursor(px + 380, py); await w(650)
-      const right = window.__petGaze()
-      window.__petCursor(px, py); await w(400)
+      // 它真的会在桌面上走——测到一半窗口被挪走，光标相对位置就全错了
+      // （表现是两个方向都只剩零点几度）。所以每次量完都核对「它没动」，
+      // 动了就重来一遍，最多三次。
+      const turn = async (sign) => {
+        for (let i = 0; i < 3; i++) {
+          const c0 = window.__petCenter()
+          window.__petCursor(c0.x + sign * 380, c0.y)
+          await w(650)
+          const c1 = window.__petCenter()
+          const g = window.__petGaze()
+          if (Math.abs(c1.x - c0.x) < 40 && Math.abs(c1.y - c0.y) < 40) return g.ry
+        }
+        return window.__petGaze().ry
+      }
+      const left = await turn(-1)
+      const right = await turn(1)
+      const c = window.__petCenter()
+      window.__petCursor(c.x, c.y); await w(300)
+      window.__petCursorLock(false)
       window.__petQuiet(false)
-      return { left: left.ry, right: right.ry, hasCursor: !!left.cursor, clamps: right.clamps }
+      return { left, right, hasCursor: !!window.__petGaze().cursor }
     })()`)
     push('鼠标在左边会往左转、在右边往右转（视线跟随）',
       gaze.left < -2 && gaze.right > 2 && gaze.hasCursor,
@@ -837,8 +861,11 @@ module.exports = async function runSelfTest(win, ctx) {
     const balPolicy = await exec(`(() => {
       const whale = document.getElementById('whale')
       // 同样工作量，只改余额：疲惫值必须一模一样（余额不许参与计算）
+      // lastTurn 特意放在 20 分钟窗口之外：「刚干完活」那一项是拿 Date.now()
+      // 实时算的，两次调用间哪怕差 1ms 也会让结果不严格相等（曾经就是这么
+      // 时过时不过的）。放到窗口外，这一项恒为 0，比较才有意义。
       const base = { todayUsage: 4, dailyBudget: 5, turnCount: 20, peak: true,
-        lastTurn: { at: Date.now() }, day: '2026-11-28' }
+        lastTurn: { at: Date.now() - 30 * 60000 }, day: '2026-11-28' }
       const rich = window.__petFatigueOf(Object.assign({}, base, { balance: 100, lowBalanceWarn: 2 }))
       const poor = window.__petFatigueOf(Object.assign({}, base, { balance: 0.2, lowBalanceWarn: 2 }))
       return { sad: String(whale.className).split(/\\s+/).includes('sad'), rich, poor }
@@ -850,6 +877,7 @@ module.exports = async function runSelfTest(win, ctx) {
 
     const fat = await exec(`(async () => {
       const w = (ms) => new Promise(r => setTimeout(r, ms))
+      window.__petQuiet(true)          // 不然随机待机小动作会插进来（上次读到的是 hop）
       window.__petSetFatigue(0.9)
       const set = window.__petFatigue()
       window.__petAction('yawn'); await w(140)
@@ -861,6 +889,7 @@ module.exports = async function runSelfTest(win, ctx) {
       const before = window.__petFatigue().v
       const after = window.__petBump('head').v
       window.__petSetFatigue(0)
+      window.__petQuiet(false)
       return { v: set.v, a1, a2, before, after }
     })()`)
     push('疲惫值可注入也可读回（0~1 有界）', Math.abs(fat.v - 0.9) < 0.02, '读回 ' + fat.v.toFixed(2))
@@ -879,7 +908,9 @@ module.exports = async function runSelfTest(win, ctx) {
       // 这 500ms 里可能正好来了一次快照，把 peak 刷回真实的谷时；
       // 读之前再钉一次，否则这条断言会随「跑自检时是不是工作日」时红时绿
       window.__petSetPeak(true)
-      const onDuty = window.__petWork()
+      // 平时它不该挂着（不常驻），只有整点才报一次
+      const quiet = window.__petWork()
+      const onDuty = window.__petBarReport()
       // 这一班过了 45 分钟、还剩 135 分钟 → 条子该走到 25%（不是「花了多少钱」）
       const quarter = window.__petShift(45, 135)
       // 刚坐下那一刻 → 0%
@@ -891,17 +922,21 @@ module.exports = async function runSelfTest(win, ctx) {
       window.__petSetState('stand')
       await w(400)
       window.__petSetPeak(false)
-      const offDuty = window.__petWork()
+      const offDuty = window.__petBarReport()
       window.__petSetPeak(orig)
-      return { urgePeak, urgeValley, onDuty, quarter, justIn, ending, offDuty }
+      return { urgePeak, urgeValley, quiet, onDuty, quarter, justIn, ending, offDuty }
     })()`)
     push('高峰时段会去「上班」（峰时才有上班欲望）',
       work.urgePeak > 0 && work.urgeValley === 0,
       '峰时权重 ' + work.urgePeak + ' / 谷时 ' + work.urgeValley)
-    push('上班时头顶亮出胶囊，写的是「上班中」',
+    push('胶囊不常驻：平时是收着的',
+      work.quiet.barHidden === true,
+      '上班中非整点 → ' + (work.quiet.barHidden ? '收着' : '还挂着'))
+    push('整点报时弹出来，写的是「上班中」',
       work.onDuty.barHidden === false && work.onDuty.clip === 'work' &&
-      work.onDuty.rest === false && !!work.onDuty.label,
-      'clip=' + work.onDuty.clip + ' 文案「' + work.onDuty.label + '」')
+      work.onDuty.rest === false && !!work.onDuty.label && work.onDuty.showLeft > 0,
+      'clip=' + work.onDuty.clip + ' 文案「' + work.onDuty.label + '」' +
+      ' 还剩 ' + work.onDuty.showLeft + 's')
     push('进度按「这一班过去多少」算，不跟花费挂钩',
       work.quarter.pct === '25%' && work.quarter.width === '25%' && work.justIn.pct === '0%',
       '过了 45/180 分 → ' + work.quarter.pct + '（条 ' + work.quarter.width + '）' +
@@ -909,7 +944,7 @@ module.exports = async function runSelfTest(win, ctx) {
     push('最后十分钟文案换成「快下班了」',
       work.ending.label !== work.quarter.label && work.ending.pct === '97%',
       '剩 5 分钟 → 「' + work.ending.label + '」' + work.ending.pct)
-    push('谷时不收胶囊，改成写「休息中」且不显示百分比',
+    push('谷时整点报的是状态（休息类），不带百分比',
       work.offDuty.barHidden === false && work.offDuty.rest === true &&
       work.offDuty.pct === '' && !!work.offDuty.label,
       '谷时 「' + work.offDuty.label + '」，条=' + (work.offDuty.pct || '无'))

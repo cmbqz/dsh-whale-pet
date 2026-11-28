@@ -1327,12 +1327,14 @@ function createWindow() {
           if (poseShot) {
             await win.webContents.executeJavaScript(`window.__petSetState('${mode}')`)
             await new Promise((r) => setTimeout(r, 1200))
-            // 上班截图要连「上班中 25%」一起截：周六截图时真实峰谷是谷价，
-            // 而且中途来一次快照就会把 peak 刷回去，所以要掐在最后一刻钉
+            // 胶囊平时是收着的（只在整点报 6 秒），截图得手动触发一次才拍得到。
+            // 上班那张还要钉住班次时间，否则周六截图会拍到「坐在桌前却写着周末休息」
             if (mode === 'work') {
               await win.webContents.executeJavaScript(`window.__petSetPeak(true); window.__petShift(45, 135)`)
-              await new Promise((r) => setTimeout(r, 120))
+            } else {
+              await win.webContents.executeJavaScript(`window.__petBarReport()`)
             }
+            await new Promise((r) => setTimeout(r, 150))
           }
           // 朝左走 / 被拎起来：这两个状态帧不一样，单独截来核对
           if (mode === 'walkleft') {
