@@ -124,6 +124,12 @@ html, body {
 #whaleWrap.asleep { filter: drop-shadow(0 6px 12px rgba(43, 58, 103, 0.16)) brightness(0.97) saturate(0.94); }
 
 /* ── Zzz ─────────────────────────────────────────────── */
+/* 真帧姿势（趴/躺/睡）时头更低更靠右，Zzz 得跟着挪，否则会飘在半空 */
+#zzz.low {
+  right: 52px;
+  bottom: 104px;
+}
+
 #zzz {
   position: absolute;
   right: 118px;

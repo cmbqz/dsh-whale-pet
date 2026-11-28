@@ -2,10 +2,10 @@
   "id": "whale-maid",
   "name": "鲸鱼女仆",
   "author": "DSH",
-  "version": "1.0.0",
-  "desc": "原版：蓝发白裙的鲸鱼女仆",
-  "fps": 8,
-  "crop": true,
+  "version": "2.0.0",
+  "desc": "原版：蓝发白裙的鲸鱼女仆，趴/躺/睡/爬都有专门画好的帧",
+  "fps": 6,
+  "crop": false,
   "tint": null,
   "touch": {
     "head": [0.28, 0.0, 0.44, 0.26],
@@ -13,10 +13,9 @@
   },
   "clips": {
     "stand": ["stand.png"],
-    "prone": ["stand.png"],
-    "supine": ["stand.png"],
-    "sleep": ["stand.png"],
-    "crawl": ["stand.png"],
-    "lift": ["stand.png"]
+    "prone": ["prone.png"],
+    "supine": ["supine.png"],
+    "sleep": ["sleep.png"],
+    "crawl": ["crawl_0.png", "crawl_1.png"]
   }
 }

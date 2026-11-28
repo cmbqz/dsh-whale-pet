@@ -286,6 +286,10 @@ let curClipName = 'stand'
 let clipFrame = 0
 let clipT = 0
 const spriteCache = new Map()   // 'clip#idx' -> { canvas, w, h, ox, oy, slack }
+// 切姿势时的交叉淡入：上一张帧图在 130ms 内淡出，新姿势淡入。
+// 少了这一下，换姿势就是「啪」地换贴图——这是「僵硬」最直观的来源之一。
+let fadeFrom = null
+const FADE_MS = 130
 
 function buildTintFilter(tint) {
   if (!tint || typeof tint !== 'object') return ''
@@ -332,16 +336,20 @@ function buildSprites() {
       })
     }
   }
-  useSprite(curClipName, clipFrame)
+  useSprite(curClipName, clipFrame, true)   // 重建贴图/换皮不淡入，否则会看到两套图叠着
 }
 
 /** 把指针挪到某一帧；真的换了才返回 true，避免无意义重绘 */
-function useSprite(clip, idx) {
+function useSprite(clip, idx, noFade) {
   const hit = spriteCache.get(clip + '#' + idx) ||
     spriteCache.get(clip + '#0') ||
     spriteCache.get('stand#0')
   if (!hit) return false
   if (sprite === hit.canvas) return false
+  // 换的是「姿势」而不是「同一段动画的下一帧」时，让旧的那张淡出
+  if (!noFade && sprite) {
+    fadeFrom = { img: sprite, w: spriteW, h: spriteH, ox: spriteOX, oy: spriteOY, t: 1 }
+  }
   sprite = hit.canvas
   spriteW = hit.w
   spriteH = hit.h
@@ -389,6 +397,14 @@ function renderBody(bendPx, breathPx) {
       spriteOX + dx, spriteOY + sy + dy, spriteW, sh2
     )
   }
+
+  // 姿势过渡：上一张帧图淡出，新姿势淡入（同一段动画内部切帧不走这里）
+  if (fadeFrom) {
+    const a = Math.max(0, Math.min(1, fadeFrom.t))
+    ctx.globalAlpha = a
+    ctx.drawImage(fadeFrom.img, fadeFrom.ox, fadeFrom.oy, fadeFrom.w, fadeFrom.h)
+    ctx.globalAlpha = 1
+  }
 }
 
 // ── 皮套加载 ────────────────────────────────────────────
@@ -416,6 +432,7 @@ async function applySkin(id) {
 
   skinMeta = pack.meta
   tintFilter = buildTintFilter(skinMeta.tint)
+  fadeFrom = null                  // 换整套皮套不淡入，否则会看到新旧两套叠着
 
   const decoded = {}
   for (const [clip, urls] of Object.entries(pack.frames)) {
@@ -436,6 +453,13 @@ async function applySkin(id) {
   if (!decoded.stand || !decoded.stand.length) return await loadFallbackSkin()
 
   skinClips = decoded
+  // 哪些姿势有「自己的帧图」：帧文件名和站姿不一样就算真帧
+  const standKey = (pack.frames.stand || []).join('|')
+  artPoses = {}
+  for (const [clip, urls] of Object.entries(pack.frames)) {
+    if (clip === 'stand' || !decoded[clip]) continue
+    if (urls.join('|') !== standKey) artPoses[clip] = true
+  }
   // 全皮套统一缩放比：取最大帧，保证切帧时大小不跳
   let mw = 0, mh = 0
   for (const arr of Object.values(decoded)) {
@@ -465,6 +489,7 @@ async function loadFallbackSkin() {
   let cut = im
   try { cut = cutoutWhiteBackground(im, { crop: true }) } catch { /* 用原图 */ }
   tintFilter = ''
+  artPoses = {}                    // 兜底用的是同一张站姿图，所有姿势都靠变形硬凑
   skinClips = { stand: [cut], prone: [cut], supine: [cut], sleep: [cut], crawl: [cut], lift: [cut] }
   skinMax = { w: cut.width || im.naturalWidth, h: cut.height || im.naturalHeight }
   skinMeta = { id: 'fallback', name: '原版', fps: 8, crop: true, builtin: true }
@@ -630,6 +655,30 @@ const POSES = {
   crawl:   { lean: 10,  sink: 1,  sqX: 1.05, sqY: 0.90, bend: 8,   shiftX: 0 }
 }
 
+/**
+ * 真姿势皮套的基准参数：每个姿势都有自己的帧图时用这一套。
+ *
+ * 为什么要分开：POSES 里 prone 是 sqY 0.70 + lean -17，那是给「只有一张站姿图」的
+ * 旧素材硬凑出趴的感觉。如果贴的是真趴着的帧，再套这组参数，就等于把趴着的图
+ * 又压扁一次、又转歪一次——用户说的「趴下也就缩扁了」就是这个。
+ * 所以真帧一律用中性的躺平参数：形状全交给画，弹簧只负责呼吸和惯性。
+ */
+const POSES_ART = {
+  stand:   { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
+  stretch: { lean: 0, sink: -7, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
+  prone:   { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
+  supine:  { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
+  sleep:   { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
+  crawl:   { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 }
+}
+
+// 当前皮套哪些姿势是「真帧」（帧图与站姿不同）；没有的一律走 POSES 的硬凑变形
+let artPoses = {}
+function isArtPose(name) { return !!artPoses[name] }
+function basePose(name) {
+  return (isArtPose(name) ? POSES_ART : POSES)[name] || POSES.stand
+}
+
 // 当前值 / 速度 / 目标
 const P = { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, spin: 0, shiftX: 0 }
 const V = { lean: 0, sink: 0, sqX: 0, sqY: 0, bend: 0, spin: 0, shiftX: 0 }
@@ -754,7 +803,7 @@ function enterState(name, withLine) {
 
 /** 把目标姿势写进弹簧目标；真正的 transform 由每帧的 tick 计算 */
 function setPose(name) {
-  const p = POSES[name] || POSES.stand
+  const p = basePose(name)
   T.lean = p.lean
   T.sink = p.sink
   T.sqX = p.sqX
@@ -766,6 +815,7 @@ function setPose(name) {
   whaleSlide.classList.toggle('crawl', name === 'crawl')
   shadow.className = name === 'stand' ? '' : name
   whaleWrap.classList.toggle('asleep', name === 'sleep')
+  if (zzz) zzz.classList.toggle('low', isArtPose('sleep'))
 }
 
 // ── Zzz ─────────────────────────────────────────────────
@@ -880,8 +930,8 @@ function tick(now) {
   dt = Math.min(dt, 0.05)
   clock += dt
 
-  // ① 基准目标 = 当前姿势
-  const base = POSES[curState] || POSES.stand
+  // ① 基准目标 = 当前姿势（真帧姿势用中性参数，别把画好的姿势再压一遍）
+  const base = basePose(curState)
   T.lean = base.lean
   T.sink = base.sink
   T.sqX = base.sqX
@@ -899,7 +949,19 @@ function tick(now) {
   T.sqY += breathe * (asleep ? 0.022 : 0.014)
   T.sqX -= breathe * (asleep ? 0.010 : 0.007)
   T.sink += Math.sin(clock * 1.12 * rate + ph1) * (asleep ? 1.2 : 1.8)
-  if (curState === 'stand') {
+  const art = isArtPose(curState)
+  if (art) {
+    // 真帧姿势：形状已经是画出来的，这里只加一层很轻的呼吸/起伏，
+    // 再加任何倾斜或弯曲，都会让「趴着的人」看起来像被掰歪的纸片。
+    T.sqY += breathe * 0.008
+    T.sink += Math.sin(clock * 1.12 * rate + ph1) * 0.8
+    if (curState === 'crawl') {
+      // 两步一颠，频率跟帧切换对齐：看着才像迈腿，不像在地上滑
+      const hz = ((skinMeta && skinMeta.fps) || 6) / 2
+      T.sink -= Math.abs(Math.sin(clock * Math.PI * hz)) * 1.5
+      T.lean += Math.sin(clock * Math.PI * hz) * 1.1
+    }
+  } else if (curState === 'stand') {
     T.lean += swayLow * 1.35
     T.shiftX += swayLow * 2.2
     T.bend += swayLow * 0.9
@@ -990,7 +1052,7 @@ function tick(now) {
       if (clipT >= step) {
         clipT = clipT % step
         clipFrame = (clipFrame + 1) % frames.length
-        if (useSprite(curClipName, clipFrame)) {
+        if (useSprite(curClipName, clipFrame, true)) {
           BEND_V = s.bend * 2.2
           BREATH_V = breathe * (curScale * (window.devicePixelRatio || 1)) * (asleep ? 1.0 : 1.4)
           renderBody(BEND_V, BREATH_V)
@@ -1002,9 +1064,14 @@ function tick(now) {
     else if (curClipName === 'lift') setClip(curState)
   }
 
-  // ⑥ 画布形变（降频）
+  if (fadeFrom) {
+    fadeFrom.t -= dt * 1000 / FADE_MS
+    if (fadeFrom.t <= 0) fadeFrom = null
+  }
+
+  // ⑥ 画布形变（降频；过渡期间不降频，否则淡入会一顿一顿）
   drawAcc += dt * 1000
-  if (drawAcc >= DRAW_MS) {
+  if (drawAcc >= DRAW_MS || fadeFrom) {
     drawAcc = 0
     BEND_V = s.bend * 2.2
     BREATH_V = breathe * (curScale * (window.devicePixelRatio || 1)) * (asleep ? 1.0 : 1.4)
@@ -1477,12 +1544,37 @@ btnDetailBack.addEventListener('click', closeDetail)
 
 // ── 鼠标穿透：只有角色、胶囊、面板区域接收点击 ──────────
 let lastIgnore = null
+let hitAt = 0
+let hitCache = false
+/**
+ * 角色区域的像素级命中：趴着/躺着的帧只有下半部分是实体，
+ * 如果整块 174x240 都算可点，就会出现「点它头上方的空气也能把它拎起来」。
+ * 取画布 1x1 像素的 alpha 判定，32ms 节流一次（读回 GPU 有成本）。
+ */
+function hitsSprite(x, y) {
+  const now = performance.now()
+  if (now - hitAt < 32) return hitCache
+  hitAt = now
+  hitCache = false
+  const r = canvas.getBoundingClientRect()
+  if (!r.width || !r.height) return false
+  if (x < r.left || x > r.right || y < r.top || y > r.bottom) return true   // 让 bbox 判定接管
+  const sx = Math.max(0, Math.min(canvas.width - 1, Math.floor((x - r.left) / r.width * canvas.width)))
+  const sy = Math.max(0, Math.min(canvas.height - 1, Math.floor((y - r.top) / r.height * canvas.height)))
+  try {
+    hitCache = ctx.getImageData(sx, sy, 1, 1).data[3] > 20
+  } catch {
+    hitCache = true
+  }
+  return hitCache
+}
+
 function syncHitTest(e) {
   // 拖拽 / 按住期间一律不切穿透：窗口正跟着光标跑，命中检测必然判错，
   // 一判错就穿透，一穿透就收不到 mouseup —— 那就是「放也放不下」的根源
   if (dragging || pressing) return
   const el = document.elementFromPoint(e.clientX, e.clientY)
-  const onWhale = !!(el && el.closest('#whaleWrap'))
+  const onWhale = !!(el && el.closest('#whaleWrap')) && hitsSprite(e.clientX, e.clientY)
   const onBubble = !!(el && el.closest('#bubble'))
   const onEditor = !!(el && el.closest('#modelEditor'))
   const onDetail = !!(el && el.closest('#detail'))
@@ -2091,6 +2183,36 @@ window.__petInk = () => {
     return n
   } catch { return -1 }
 }
+/**
+ * 不透明像素的包围盒（设备像素）。自检用它证明「趴下是换了张趴着的画」，
+ * 而不是「把站着的画压扁」——压扁的包围盒是同一个宽度变矮，真帧是变宽变矮。
+ */
+window.__petInkBox = () => {
+  try {
+    const W = canvas.width, H = canvas.height
+    const d = ctx.getImageData(0, 0, W, H).data
+    let x0 = W, y0 = H, x1 = -1, y1 = -1
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (d[(y * W + x) * 4 + 3] > 20) {
+          if (x < x0) x0 = x
+          if (x > x1) x1 = x
+          if (y < y0) y0 = y
+          if (y > y1) y1 = y
+        }
+      }
+    }
+    if (x1 < 0) return null
+    return { w: x1 - x0 + 1, h: y1 - y0 + 1, x: x0, y: y0, cw: W, ch: H }
+  } catch { return null }
+}
+/** 当前皮套哪些姿势用的是「真帧」 */
+window.__petArt = () => ({
+  clips: Object.keys(artPoses),
+  frame: clipFrame,
+  clip: curClipName,
+  pose: { sqX: P.sqX, sqY: P.sqY, lean: P.lean }
+})
 window.__petSoundAll = () => {
   try {
     ;['click', 'open', 'close', 'happy', 'plop', 'wake', 'crawl', 'roll'].forEach((k) => sound[k]())

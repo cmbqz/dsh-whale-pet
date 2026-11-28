@@ -3,6 +3,8 @@ dist/
 config.json
 selftest-report.json
 shot.png
+shot-*.png
+art-raw/
 shot-open.png
 shot-detail.png
 shot-skins.png
@@ -11,3 +13,4 @@ pose-*.png
 .DS_Store
 Thumbs.db
 out-*/
+out-*.zip

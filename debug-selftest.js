@@ -447,10 +447,50 @@ module.exports = async function runSelfTest(win, ctx) {
       await exec(`window.pet.skinSet(${JSON.stringify(skinA.id)})`)
       await wait(900)
       const skinBack = await exec(`window.__petSkin()`)
+      const artBack = await exec(`window.__petArt()`)
       push('能换回原来的皮套', skinBack.id === skinA.id, '回到 ' + skinBack.id)
+      push('换回后真姿势帧也回来了',
+        Array.isArray(artBack.clips) && artBack.clips.includes('prone'),
+        '真帧姿势：' + (artBack.clips || []).join(','))
     } else {
       push('有第二套皮套可以换', false, '只有一套，换皮没法验证')
     }
+
+    // ── 13c. 真姿势帧：趴下必须是「换了张趴着的画」，不是把站着的压扁 ──
+    const artInfo = await exec(`window.__petArt()`)
+    push('趴/躺/睡/爬都有自己画好的帧',
+      ['prone', 'supine', 'sleep', 'crawl'].every((k) => (artInfo.clips || []).includes(k)),
+      '真帧姿势：' + (artInfo.clips || []).join(','))
+
+    await exec(`window.__petSetState('stand')`)
+    await wait(800)
+    const boxStand = await exec(`window.__petInkBox()`)
+
+    await exec(`window.__petSetState('prone')`)
+    await wait(950)
+    const boxProne = await exec(`window.__petInkBox()`)
+    const artProne = await exec(`window.__petArt()`)
+    const hRatio = boxStand && boxProne ? boxProne.h / boxStand.h : 1
+    const wRatio = boxStand && boxProne ? boxProne.w / boxStand.w : 0
+    // 压扁的特征是「高度缩、宽度不变」；真趴姿是「高度缩、宽度反而变宽」
+    push('趴下是换成了趴着的帧（变矮但不塌）',
+      hRatio < 0.85 && hRatio > 0.3 && wRatio > 0.95,
+      '高度 ' + Math.round(hRatio * 100) + '% / 宽度 ' + Math.round(wRatio * 100) + '%')
+    push('趴下时弹簧没再把真帧压扁（sqY≈1）',
+      Math.abs(artProne.pose.sqY - 1) < 0.08 && Math.abs(artProne.pose.lean) < 8,
+      'sqY=' + artProne.pose.sqY.toFixed(3) + ' lean=' + artProne.pose.lean.toFixed(1))
+
+    // 爬行要在两帧之间真的来回切，不是拿一张图硬平移
+    await exec(`window.__petSetState('crawl')`)
+    await wait(350)
+    const seenFrames = new Set()
+    for (let i = 0; i < 7; i++) {
+      seenFrames.add((await exec(`window.__petArt()`)).frame)
+      await wait(110)
+    }
+    push('爬行真的在切帧（两拍循环）', seenFrames.size >= 2, '采到的帧号 ' + [...seenFrames].join(','))
+    await exec(`window.__petSetState('stand')`)
+    await wait(600)
 
     // ── 14. 透明区域鼠标穿透 ───────────────────────────
     const ignore = await exec(`(() => {

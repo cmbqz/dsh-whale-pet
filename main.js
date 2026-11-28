@@ -155,7 +155,9 @@ function readSkinAt(dir) {
     if (!fs.existsSync(f)) return null
     const m = JSON.parse(fs.readFileSync(f, 'utf8'))
     if (!m || typeof m !== 'object') return null
-    if (!m.clips || typeof m.clips !== 'object' || !m.clips.stand) return null
+    // 「派生皮套」可以不写 clips，只写 base + tint，帧文件从基座皮套借
+    const base = typeof m.base === 'string' && m.base ? m.base : null
+    if (!base && (!m.clips || typeof m.clips !== 'object' || !m.clips.stand)) return null
     return {
       id: String(m.id || path.basename(dir)),
       name: String(m.name || m.id || path.basename(dir)),
@@ -165,7 +167,8 @@ function readSkinAt(dir) {
       crop: m.crop !== false,
       tint: m.tint && typeof m.tint === 'object' ? m.tint : null,
       touch: m.touch && typeof m.touch === 'object' ? m.touch : null,
-      clips: m.clips,
+      clips: m.clips && typeof m.clips === 'object' ? m.clips : null,
+      base,
       dir,
       builtin: false
     }
@@ -188,7 +191,18 @@ function listSkins() {
       if (!seen.has(m.id) || !root.builtin) seen.set(m.id, m)
     }
   }
-  return [...seen.values()]
+  const all = [...seen.values()]
+  // 派生皮套：帧文件、目录都从基座借，自己只负责配色和名字。
+  // 这样「换个配色」不用把几十兆帧图复制一遍。
+  for (const s of all) {
+    if (!s.base || (s.clips && s.clips.stand)) continue
+    const src = all.find(b => b.id === s.base && b !== s)
+    if (!src) continue
+    s.clips = src.clips
+    s.dir = src.dir
+    s.fps = s.fps || src.fps
+  }
+  return all
 }
 
 function findSkin(id) {
@@ -247,7 +261,7 @@ function loadSkinPack(id) {
   for (const clip of Object.keys(meta.clips)) {
     if (!frames[clip]) frames[clip] = frames.stand
   }
-  const { clips, dir, ...clean } = meta
+  const { clips, dir, base, ...clean } = meta
   return { meta: clean, frames, missing }
 }
 
@@ -866,8 +880,14 @@ function createWindow() {
     win.webContents.once('did-finish-load', () => {
       const mode = process.env.PET_SHOT
       const wantOpen = mode === 'open' || mode === 'detail' || mode === 'skins'
+      // PET_SHOT=prone|crawl|sleep|supine 可以指定姿势截图，用来核对真帧效果
+      const poseShot = ['stand', 'prone', 'crawl', 'sleep', 'supine', 'stretch'].includes(mode)
       setTimeout(async () => {
         try {
+          if (poseShot) {
+            await win.webContents.executeJavaScript(`window.__petSetState('${mode}')`)
+            await new Promise((r) => setTimeout(r, 1200))
+          }
           if (wantOpen) {
             const fn = mode === 'detail' ? '__petOpenDetail' : '__petOpen'
             await win.webContents.executeJavaScript(`window.${fn} && window.${fn}()`)
@@ -888,7 +908,8 @@ function createWindow() {
           const image = await win.webContents.capturePage()
           const shotName = mode === 'detail' ? 'shot-detail.png'
             : mode === 'skins' ? 'shot-skins.png'
-              : wantOpen ? 'shot-open.png' : 'shot.png'
+              : poseShot ? 'shot-' + mode + '.png'
+                : wantOpen ? 'shot-open.png' : 'shot.png'
           fs.writeFileSync(path.join(__dirname, shotName), image.toPNG())
           console.log('截图已保存:', shotName)
         } catch (e) {
