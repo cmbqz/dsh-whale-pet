@@ -54,6 +54,10 @@ const chipCoin = document.querySelector('.chip-coin')
 const sizeRange = document.getElementById('sizeRange')
 const sizeVal = document.getElementById('sizeVal')
 const zzz = document.getElementById('zzz')
+// 上班中的头顶进度条（只在高峰时段出现）
+const workBar = document.getElementById('workBar')
+const workFill = document.getElementById('workFill')
+const workPct = document.getElementById('workPct')
 const wbRow = document.getElementById('wbRow')
 const wbCredits = document.getElementById('wbCredits')
 const manualLabel = document.getElementById('manualLabel')
@@ -716,6 +720,7 @@ const I18N = {
     roll: ['滚一圈！', '转晕了…', '看我打滚'],
     state: {
       stand: ['站会儿', '起来活动一下', '嗯…还是站着吧', '站在这儿看你'],
+      work: ['上班中，别打扰', '先把这阵忙完', '敲键盘…敲键盘…'],
       stretch: ['伸个懒腰…', '坐久了，拉一下', '啊——舒服'],
       prone: ['累了，趴一下', '地面凉凉的，趴会儿', '不想站了', '趴一下就好'],
       supine: ['翻个身躺平', '躺一下，就一下', '仰着比较舒服'],
@@ -741,6 +746,7 @@ const I18N = {
     roll: ['Roll!', 'Dizzy…', 'Watch me tumble'],
     state: {
       stand: ['Standing a bit', 'Stretch my legs', 'Mm… standing is fine', 'Watching you from here'],
+      work: ['Working — hold on', 'Getting through this batch', 'Type type type…'],
       stretch: ['Big stretch…', 'Sat too long, gotta stretch', 'Aah— nice'],
       prone: ['Tired, lying down', "Floor's cool, staying here", "Don't wanna stand", 'Just a short rest'],
       supine: ['Flopping onto my back', 'Just lying down, briefly', 'Back feels better'],
@@ -766,6 +772,7 @@ const I18N = {
     roll: ['ころん！', '目が回る…', '見て、転がるよ'],
     state: {
       stand: ['ちょっと立ってる', '体を動かそう', 'ん…やっぱり立つ', 'ここから見てるね'],
+      work: ['仕事中、ちょっと待って', 'この山を片付ける', 'カタカタ…'],
       stretch: ['のびーっ…', '座りすぎ、伸ばさなきゃ', 'あー、気持ちいい'],
       prone: ['疲れた、うつぶせ', '床がひんやり、ここにいる', '立ちたくない', 'ちょっとだけ'],
       supine: ['ごろっと仰向け', 'ちょっとだけ寝転ぶ', '仰向けが楽'],
@@ -884,7 +891,9 @@ const POSES = {
   prone:   { lean: -17, sink: 2,  sqX: 1.10, sqY: 0.70, bend: 7,   shiftX: 0 },
   supine:  { lean: -86, sink: -84, sqX: 1.00, sqY: 0.88, bend: -3,  shiftX: 84 },
   sleep:   { lean: -13, sink: 3,  sqX: 1.12, sqY: 0.66, bend: 9,   shiftX: 0 },
-  crawl:   { lean: 10,  sink: 1,  sqX: 1.05, sqY: 0.90, bend: 8,   shiftX: 0 }
+  crawl:   { lean: 10,  sink: 1,  sqX: 1.05, sqY: 0.90, bend: 8,   shiftX: 0 },
+  // 上班：皮套里有专门帧时用 POSES_ART.work；没有帧的皮套就退化成「站着办公」
+  work:    { lean: 0,   sink: 0,  sqX: 1,    sqY: 1,    bend: 0,   shiftX: 0 }
 }
 
 /**
@@ -903,7 +912,9 @@ const POSES_ART = {
   sleep:   { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
   crawl:   { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
   // 悬空帧：四肢已经画成下垂的了，这里只留「被拎着」该有的摆动，不再拉长
-  lift:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 }
+  lift:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
+  // 上班帧：坐姿已经画好了，弹簧只负责打字时的轻微起伏
+  work:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 }
 }
 
 // 当前皮套哪些姿势是「真帧」（帧图与站姿不同）；没有的一律走 POSES 的硬凑变形
@@ -960,7 +971,25 @@ const BEHAVIOR = {
   prone:   { dwell: [8, 16],   next: [['sleep', 4], ['crawl', 3], ['stand', 3]] },
   supine:  { dwell: [8, 16],   next: [['sleep', 3], ['stand', 3], ['prone', 2]] },
   sleep:   { dwell: [45, 110], next: [['prone', 2], ['stand', 5]] },
-  crawl:   { dwell: [7, 12],   next: [['stand', 3], ['crawl', 3], ['prone', 2]] }
+  crawl:   { dwell: [7, 12],   next: [['stand', 3], ['crawl', 3], ['prone', 2]] },
+  // 上班：坐得住，一坐几十秒到一分半；中间起身活动一下再坐下
+  work:    { dwell: [45, 100], next: [['work', 5], ['stand', 3], ['stretch', 1]] }
+}
+
+/** 该不该上班：高峰时段（工作日 9-12 / 14-18，不含法定节假日）它就上班。
+ *  这是「跟真实峰谷价咬合」的那条线——别的桌宠没有这个东西。 */
+function workUrge() {
+  return lastSnapshot && lastSnapshot.peak && artPoses.work ? 7 : 0
+}
+
+/** 出下一个姿势时的候选表：高峰时段给站姿多开一个「去上班」的出口 */
+function nextOptions(state) {
+  const b = BEHAVIOR[state]
+  if (!b) return [['stand', 1]]
+  let pairs = b.next
+  const urge = workUrge()
+  if (urge > 0 && state === 'stand') pairs = pairs.concat([['work', urge]])
+  return pairs
 }
 
 // 换姿势时说的话已迁到 I18N.*.state（三套语言），这里不再单列
@@ -1145,7 +1174,7 @@ function scheduleNext() {
   stateTimer = setTimeout(() => {
     // 面板开着、或者刚被摸过，就先安分待着，别在你看数据的时候满地爬
     if (bubbleOpen || Date.now() - lastInteractAt < 2500) { scheduleNext(); return }
-    let next = weightedNext(b.next)
+    let next = weightedNext(nextOptions(curState))
     // 铁律：余额高低一律不影响它怎么动。动作库、走动频率、互动反应都只看「心情」，
     // 跟钱包无关——没钱是主人的事，不该让它变成一块石头。
     // （旧逻辑在这里按 lowBalanceWarn 把 stretch 改成 prone，已移除）
@@ -1189,6 +1218,12 @@ function enterState(name, withLine) {
     window.pet.walkStop()
   }
 
+  // 上班 = 坐在桌前不挪窝。走动中直接坐下会「坐着滑走」，必须先停窗
+  if (name === 'work' && walking) {
+    walking = false
+    window.pet.walkStop()
+  }
+
   if (name === 'prone' || name === 'supine' || name === 'sleep') sound.plop()
   else if (name === 'stand' && from && from !== 'stand') { sound.wake(); playAccent('wake') }
 
@@ -1217,6 +1252,8 @@ function setPose(name) {
   whaleSlide.classList.toggle('crawl', name === 'crawl')
   shadow.className = name === 'stand' ? '' : name
   whaleWrap.classList.toggle('asleep', name === 'sleep')
+  // 头顶那条「上班中」只在真的坐在桌前时亮，换任何姿势都收掉
+  workBar.classList.toggle('hidden', name !== 'work')
   if (zzz) zzz.classList.toggle('low', isArtPose('sleep'))
 }
 
@@ -1586,6 +1623,15 @@ function frameStep(now) {
     }
   }
 
+  // 上班时的打字律动：手腕在敲，身体跟着一点点起伏。
+  // 幅度压在 1px 以内（大了就像发抖）；有一次性动作时让路，别跟它抢。
+  if (curState === 'work' && !action && artPoses.work) {
+    const beat = Math.sin(clock * Math.PI * 2 * 2.4)
+    const base = basePose('work')
+    T.sink = base.sink + beat * 0.9
+    T.lean = base.lean + beat * 0.35
+  }
+
   // ④ 弹簧
   sanitizeTargets()
   for (const k in SPRING) stepSpring(dt, k)
@@ -1814,6 +1860,20 @@ function render(data) {
     elBudgetText.textContent = '预算 ' + money(data.dailyBudget) + ' · ' + pct + '%'
   } else {
     elBudgetWrap.classList.add('hidden')
+  }
+
+  // 头顶「上班中」的进度 = 今天预算用掉多少。没有预算就看今日已用占余额的比例，
+  // 两个都没有就显示 —，绝不留一个空格子让人以为坏了。
+  {
+    let pct = null
+    const budget = Number(data.dailyBudget) || 0
+    const used = Number(data.todayUsage)
+    if (budget > 0 && isFinite(used)) pct = Math.max(0, Math.min(100, (used / budget) * 100))
+    else if (isFinite(used) && Number(data.balance) > 0) pct = Math.max(0, Math.min(100, (used / Number(data.balance)) * 100))
+    workFill.style.width = (pct == null ? 0 : pct) + '%'
+    workPct.textContent = pct == null ? '—' : Math.round(pct) + '%'
+    // 谷时它不该坐在桌前：万一上个数据点时还在上班，这里立刻收掉
+    if (!data.peak && curState === 'work') enterState('stand', false)
   }
 
   // 上一轮消耗：金额 + token 量，这是建立成本直觉最有用的一条
@@ -2419,9 +2479,11 @@ function updateTilt(cx, cy) {
     if (dist > 320) { canvas.style.transform = ''; return }
     // 越近转得越多；烦躁的时候故意别过头去（负数 = 反方向）
     const bias = curMood === 'annoyed' ? -0.45 : 1
-    const rot = Math.max(-3.4, Math.min(3.4, dx * 0.012 * bias))
-    const shift = Math.max(-3, Math.min(3, dx * 0.01))
-    const ry = Math.max(-9, Math.min(9, dx * 0.035 * bias))
+    // 上班时眼睛该盯着屏幕，只在余光里瞥你一下 —— 幅度收到四成
+    const busy = curState === 'work' ? 0.42 : 1
+    const rot = Math.max(-3.4, Math.min(3.4, dx * 0.012 * bias * busy))
+    const shift = Math.max(-3, Math.min(3, dx * 0.01 * busy))
+    const ry = Math.max(-9, Math.min(9, dx * 0.035 * bias * busy))
     canvas.style.transform =
       'rotate(' + rot.toFixed(2) + 'deg) translateX(' + shift.toFixed(1) + 'px)' +
       ' rotateY(' + ry.toFixed(2) + 'deg)'
@@ -3126,6 +3188,21 @@ window.__petSetFatigue = (v) => {
 window.__petFatigueOf = (snap) => fatigueTargetOf(snap)
 // 自检用：直接走「摸到某个部位」的记账路径，省得去猜像素坐标
 window.__petBump = (zone) => { touchMood(zone); return { v: fatigue.v, target: fatigue.target } }
+
+// 上班状态：自检要能看「高峰才上班、谷时收牌子」，所以要能临时改峰谷标记
+window.__petWork = () => ({
+  urge: workUrge(),
+  state: curState,
+  clip: curClipName,
+  barHidden: workBar.classList.contains('hidden'),
+  pct: workPct.textContent,
+  width: workFill.style.width
+})
+window.__petSetPeak = (v) => {
+  if (!lastSnapshot) lastSnapshot = { peak: !!v }
+  else lastSnapshot.peak = !!v
+  return workUrge()
+}
 // 自检用：直接把「光标在哪」钉死，验证左右转头方向对不对（不用真的动你的鼠标）
 window.__petCursor = (x, y) => { cursorPt = { x, y }; return cursorPt }
 // 自检用：往弹簧里灌一个极端冲量，验证安全阀真的会拦住（复现「压成一坨」那条路）

@@ -1280,7 +1280,7 @@ function createWindow() {
       const mode = process.env.PET_SHOT
       const wantOpen = mode === 'open' || mode === 'detail' || mode === 'skins' || mode === 'agent'
       // PET_SHOT=prone|crawl|sleep|supine 可以指定姿势截图，用来核对真帧效果
-      const poseShot = ['stand', 'prone', 'crawl', 'sleep', 'supine', 'stretch'].includes(mode)
+      const poseShot = ['stand', 'prone', 'crawl', 'sleep', 'supine', 'stretch', 'work'].includes(mode)
       setTimeout(async () => {
         try {
           if (poseShot) {

@@ -522,7 +522,9 @@ module.exports = async function runSelfTest(win, ctx) {
     await wait(900)
     // b0 是按当前 scale 量到的，换算到 1.2 要除以 scale，不能直接乘 1.2
     const kBig = 1.2 / scale
-    const bBig = await waitBounds(Math.round(b0.width * kBig), Math.round(b0.height * kBig), 3000)
+    // 预算给到 5 秒：窗口缩放是主进程动画，机器忙的时候 3 秒偶尔不够，
+    // 会读到中途值误报（跑两遍一遍过一遍挂，最消耗信任的就是这种 flake）
+    const bBig = await waitBounds(Math.round(b0.width * kBig), Math.round(b0.height * kBig), 5000)
     push('改大小后窗口按比例放大',
       near(bBig.width, Math.round(b0.width * kBig)) && near(bBig.height, Math.round(b0.height * kBig)),
       bBig.width + 'x' + bBig.height + ' 期望 ' + Math.round(b0.width * kBig) + 'x' + Math.round(b0.height * kBig))
@@ -861,6 +863,31 @@ module.exports = async function runSelfTest(win, ctx) {
       fat.a1 === 'yawn' && fat.a2 === 'rubEyes', '依次播到 ' + fat.a1 + ' / ' + fat.a2)
     push('摸头能把疲惫值往回拉（照顾它=回血）', fat.after < fat.before - 0.02,
       '摸头前 ' + fat.before.toFixed(2) + ' → 摸头后 ' + fat.after.toFixed(2))
+    // ── 16. 高峰上班：只有峰时才坐桌前，谷时收牌子 ──────────
+    const work = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      const orig = window.__petWork().urge > 0
+      window.__petSetPeak(true)
+      const urgePeak = window.__petWork().urge
+      window.__petSetState('work')
+      await w(500)
+      const onDuty = window.__petWork()
+      window.__petSetPeak(false)
+      const urgeValley = window.__petWork().urge
+      window.__petSetState('stand')
+      await w(400)
+      const offDuty = window.__petWork()
+      window.__petSetPeak(orig)
+      return { urgePeak, urgeValley, onDuty, offDuty }
+    })()`)
+    push('高峰时段会去「上班」（峰时才有上班欲望）',
+      work.urgePeak > 0 && work.urgeValley === 0,
+      '峰时权重 ' + work.urgePeak + ' / 谷时 ' + work.urgeValley)
+    push('上班时头顶亮出「上班中」进度条，换回站姿就收掉',
+      work.onDuty.barHidden === false && work.onDuty.clip === 'work' &&
+      work.offDuty.barHidden === true,
+      '上班 clip=' + work.onDuty.clip + ' 条=' + (work.onDuty.barHidden ? '藏' : '显示') +
+      ' · 站姿 条=' + (work.offDuty.barHidden ? '藏' : '显示'))
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
   } finally {

@@ -141,6 +141,14 @@
       </div>
     </div>
 
+    <!-- 上班中：只在高峰时段出现，进度 = 今天预算用掉多少。
+         放在 stage 层而不是角色层：角色层的 z-index 比气泡低，挂在里面会被气泡压住 -->
+    <div id="workBar" class="hidden">
+      <span class="wb-l">上班中</span>
+      <span class="wb-t"><i id="workFill"></i></span>
+      <span class="wb-p" id="workPct">—</span>
+    </div>
+
     <!-- 睡觉时冒的 Zzz -->
     <div id="zzz"></div>
 

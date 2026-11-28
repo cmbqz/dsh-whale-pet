@@ -125,6 +125,57 @@ html, body {
 /* 注意：这里刻意没有「余额不足 → 变灰」的样式。
    钱不够是主人的事，不该让它看起来像快坏掉了；余额只影响它嘴上说什么。 */
 
+/* 上班中：头顶一条细进度，进度 = 今天预算用掉多少
+   只在高峰时段亮，谷时整条隐藏 —— 它下班了就安安静静趴着，别留个牌子碍事 */
+#workBar {
+  position: absolute;
+  /* 角色中线：窗口右缘 6px + 角色宽 174 的一半，再往回推自己一半 */
+  right: 93px;
+  bottom: 240px;
+  transform: translateX(50%);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  /* 深靛蓝底而不是白底：白色胶囊贴在白色气泡下面几乎看不见 */
+  background: linear-gradient(180deg, #5a6fd0, #4457b6);
+  box-shadow: 0 3px 10px rgba(43, 58, 103, 0.28);
+  font-size: 10px;
+  line-height: 1;
+  color: #fff;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 9;
+  animation: wbIn 0.28s ease;
+}
+
+#workBar.hidden { display: none; }
+
+#workBar .wb-t {
+  width: 32px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.32);
+  overflow: hidden;
+}
+
+#workBar .wb-t i {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: #fff;
+  transition: width 0.4s ease;
+}
+
+#workBar .wb-p { font-weight: 700; font-variant-numeric: tabular-nums; }
+
+@keyframes wbIn {
+  from { opacity: 0; transform: translateX(50%) translateY(4px); }
+  to   { opacity: 1; transform: translateX(50%) translateY(0); }
+}
+
 /* 睡觉时整体压暗一点点，像真的睡着了 */
 #whaleWrap.asleep { filter: drop-shadow(0 6px 12px rgba(43, 58, 103, 0.16)) brightness(0.97) saturate(0.94); }
 
