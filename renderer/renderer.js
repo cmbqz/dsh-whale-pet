@@ -54,8 +54,9 @@ const chipCoin = document.querySelector('.chip-coin')
 const sizeRange = document.getElementById('sizeRange')
 const sizeVal = document.getElementById('sizeVal')
 const zzz = document.getElementById('zzz')
-// 上班中的头顶进度条（只在高峰时段出现）
+// 头顶状态胶囊：上班写着「上班中 + 本班进度」，不上班写「午休 / 下班了 / 周末休息」
 const workBar = document.getElementById('workBar')
+const workLabel = workBar.querySelector('.wb-l')
 const workFill = document.getElementById('workFill')
 const workPct = document.getElementById('workPct')
 const wbRow = document.getElementById('wbRow')
@@ -726,7 +727,10 @@ const I18N = {
       supine: ['翻个身躺平', '躺一下，就一下', '仰着比较舒服'],
       sleep: ['我眯一会儿…', '困了，睡一下', 'Zzz…'],
       crawl: ['无聊，爬两圈', '挪个位置', '到处看看', '活动活动手脚']
-    }
+    },
+    // 头顶胶囊的文案。峰时用 work / ending，谷时按 valleyKind 取一个
+    bar: { work: '上班中', ending: '快下班了', night: '睡觉中', before: '还没上班',
+           lunch: '午休', after: '下班了', weekend: '周末休息', holiday: '假期' }
   },
   en: {
     hello: ["I'm here — balance {bal}", 'Spent {today} today', 'Off-peak now, good time for heavy jobs', 'Tap the little pill at bottom-left for details', "Call me anytime, I'm not going anywhere"],
@@ -752,7 +756,9 @@ const I18N = {
       supine: ['Flopping onto my back', 'Just lying down, briefly', 'Back feels better'],
       sleep: ['Napping a bit…', 'Sleepy, sleeping', 'Zzz…'],
       crawl: ['Bored, doing laps', 'Moving elsewhere', 'Looking around', 'Stretching my limbs']
-    }
+    },
+    bar: { work: 'Working', ending: 'Almost off', night: 'Asleep', before: 'Before shift',
+           lunch: 'Lunch break', after: 'Off duty', weekend: 'Weekend', holiday: 'Holiday' }
   },
   ja: {
     hello: ['いるよ、残高 {bal}', '今日は {today} 使った', '今はオフピーク、重い作業に向いてる', '左下の小さいカプセルで明細が見られる', '呼んでくれればいつでも'],
@@ -778,7 +784,9 @@ const I18N = {
       supine: ['ごろっと仰向け', 'ちょっとだけ寝転ぶ', '仰向けが楽'],
       sleep: ['ちょっとお昼寝…', '眠い、寝るね', 'Zzz…'],
       crawl: ['ひま、ちょっと歩く', '場所を変えよう', 'あたりを見てくる', '手足を動かす']
-    }
+    },
+    bar: { work: '勤務中', ending: 'もうすぐ退勤', night: '寝てる', before: '始業前',
+           lunch: 'お昼休み', after: '退勤', weekend: '週末', holiday: '休み' }
   }
 }
 
@@ -974,6 +982,69 @@ const BEHAVIOR = {
   crawl:   { dwell: [7, 12],   next: [['stand', 3], ['crawl', 3], ['prone', 2]] },
   // 上班：坐得住，一坐几十秒到一分半；中间起身活动一下再坐下
   work:    { dwell: [45, 100], next: [['work', 5], ['stand', 3], ['stretch', 1]] }
+}
+
+// ── 头顶状态胶囊 ─────────────────────────────────────────
+// 峰时：条子走的是「这一班过去多少」（9:00 → 0%，12:00 → 满），不是花了多少钱。
+// 谷时：条子和百分比都收起来，只剩一句「午休 / 下班了 / 周末休息」。
+// 为什么改：原来的百分比 = 今日花费÷日预算，没花钱时整天是 0%（像卡死），
+// 中午吃个饭又能从 8% 直接跳到 80%（像快下班），跟「这一班」没有任何关系。
+const shift = { peak: false, start: 0, end: 0, valleyKind: null }
+let barLabelCache = ''
+let barPctCache = -2
+
+/** 每个姿势头顶的高度不一样：躺/趴的时候头在下面，胶囊得跟着降，否则飘在半空 */
+const BAR_BOTTOM = { stand: 240, work: 240, stretch: 252, lift: 250, prone: 152, supine: 152, sleep: 152, crawl: 156 }
+
+function shiftPct() {
+  const { start, end } = shift
+  if (!(end > start)) return null
+  return Math.max(0, Math.min(100, ((Date.now() - start) / (end - start)) * 100))
+}
+
+/** 谷时那句「在干嘛」；还没有快照（不知道今天是工作日还是周末）时返回空 */
+function restLabel() {
+  const bar = (I18N[curLang] || I18N.zh).bar || I18N.zh.bar
+  return (shift.valleyKind && bar[shift.valleyKind]) || ''
+}
+
+function paintWorkBar(force) {
+  const bar = (I18N[curLang] || I18N.zh).bar || I18N.zh.bar
+  const rest = !shift.peak
+  if (force) {
+    workBar.classList.toggle('rest', rest)
+    barLabelCache = '__stale__'
+    barPctCache = -2
+  }
+  let label
+  let pct = null
+  if (rest) {
+    label = restLabel()
+  } else {
+    pct = shiftPct()
+    // 最后十分钟换个说法，才有「熬到下班」的实感
+    const left = shift.end - Date.now()
+    label = left > 0 && left <= 10 * 60000 ? bar.ending : bar.work
+  }
+  // 睡觉时不挂胶囊：Zzz 已经在说这件事了，两个东西叠在一起也挤不开
+  workBar.classList.toggle('hidden', curClipName === 'sleep' || !label)
+  if (!label) return
+  if (label !== barLabelCache) {
+    workLabel.textContent = label
+    barLabelCache = label
+  }
+  const n = rest ? null : (pct == null ? -1 : Math.round(pct))
+  if (n !== barPctCache) {
+    workFill.style.width = (n == null ? 0 : Math.max(0, n)) + '%'
+    workPct.textContent = n == null ? '' : (n < 0 ? '—' : n + '%')
+    barPctCache = n
+  }
+}
+
+/** 每个姿势头顶的高度不同，换帧时把胶囊挪过去（显隐统一交给 paintWorkBar） */
+function syncWorkBarPos(clip) {
+  const base = clip === 'walk' || clip === 'walk_l' ? 'stand' : clip
+  workBar.style.bottom = (BAR_BOTTOM[base] || 240) + 'px'
 }
 
 /** 该不该上班：高峰时段（工作日 9-12 / 14-18，不含法定节假日）它就上班。
@@ -1252,8 +1323,9 @@ function setPose(name) {
   whaleSlide.classList.toggle('crawl', name === 'crawl')
   shadow.className = name === 'stand' ? '' : name
   whaleWrap.classList.toggle('asleep', name === 'sleep')
-  // 头顶那条「上班中」只在真的坐在桌前时亮，换任何姿势都收掉
-  workBar.classList.toggle('hidden', name !== 'work')
+  // 头顶胶囊常驻：峰时写班次进度，谷时写「休息中」，所以这里只调位置不改显隐
+  syncWorkBarPos(name)
+  paintWorkBar(true)
   if (zzz) zzz.classList.toggle('low', isArtPose('sleep'))
 }
 
@@ -1434,6 +1506,7 @@ function playAccent(name, ms) {
 // ── 每帧：算目标 → 弹簧 → 写 transform → 重绘画布 ───────
 let lastFrameT = 0
 let drawAcc = 0
+let barAcc = 0
 const DRAW_MS = 1000 / 32          // 画布 32fps 足够，省 CPU
 
 function stepSpring(dt, key) {
@@ -1502,6 +1575,10 @@ function frameStep(now) {
   if (!isFinite(dt) || dt <= 0) dt = 0.016
   dt = Math.min(dt, 0.05)
   clock += dt
+  // 班次进度自己按墙上时间走：每 250ms 刷一次就够（快照可能十几秒才来一次，
+  // 光等快照的话条子会一顿一顿地跳）
+  barAcc += dt
+  if (barAcc >= 0.25) { barAcc = 0; paintWorkBar(false) }
 
   // 情绪慢慢淡下去，顺便决定这会儿是什么心情
   decayMood(dt)
@@ -1862,16 +1939,13 @@ function render(data) {
     elBudgetWrap.classList.add('hidden')
   }
 
-  // 头顶「上班中」的进度 = 今天预算用掉多少。没有预算就看今日已用占余额的比例，
-  // 两个都没有就显示 —，绝不留一个空格子让人以为坏了。
+  // 头顶胶囊：峰时写这一班的进度，谷时写它现在在干嘛（午休/下班/周末）
   {
-    let pct = null
-    const budget = Number(data.dailyBudget) || 0
-    const used = Number(data.todayUsage)
-    if (budget > 0 && isFinite(used)) pct = Math.max(0, Math.min(100, (used / budget) * 100))
-    else if (isFinite(used) && Number(data.balance) > 0) pct = Math.max(0, Math.min(100, (used / Number(data.balance)) * 100))
-    workFill.style.width = (pct == null ? 0 : pct) + '%'
-    workPct.textContent = pct == null ? '—' : Math.round(pct) + '%'
+    shift.peak = !!data.peak
+    shift.start = Number(data.shiftStart) || 0
+    shift.end = Number(data.shiftEnd) || 0
+    shift.valleyKind = data.valleyKind || null
+    paintWorkBar(true)
     // 谷时它不该坐在桌前：万一上个数据点时还在上班，这里立刻收掉
     if (!data.peak && curState === 'work') enterState('stand', false)
   }
@@ -3195,15 +3269,48 @@ window.__petWork = () => ({
   state: curState,
   clip: curClipName,
   barHidden: workBar.classList.contains('hidden'),
+  rest: workBar.classList.contains('rest'),
+  label: workLabel.textContent,
   pct: workPct.textContent,
-  width: workFill.style.width
+  width: workFill.style.width,
+  bottom: workBar.style.bottom
 })
 window.__petSetPeak = (v) => {
   if (!lastSnapshot) lastSnapshot = { peak: !!v }
   else lastSnapshot.peak = !!v
+  // 自检要验「条子按时间走」，所以得能直接把班次起止钉死，
+  // 否则只能真实等到 9 点，或者在测试里改系统时间
+  if (v) {
+    shift.peak = true
+    if (!(shift.end > shift.start)) {
+      shift.start = Date.now() - 30 * 60000
+      shift.end = Date.now() + 150 * 60000
+    }
+  } else {
+    shift.peak = false
+    shift.start = 0
+    shift.end = 0
+    if (!shift.valleyKind) shift.valleyKind = 'lunch'
+  }
+  paintWorkBar(true)
   return workUrge()
 }
+// 自检用：直接指定「这一班过了多少分钟 / 还剩多少分钟」，验进度和「快下班了」
+window.__petShift = (minsElapsed, minsLeft) => {
+  shift.peak = true
+  shift.start = Date.now() - minsElapsed * 60000
+  shift.end = Date.now() + minsLeft * 60000
+  paintWorkBar(true)
+  return { pct: workPct.textContent, width: workFill.style.width, label: workLabel.textContent }
+}
 // 自检用：直接把「光标在哪」钉死，验证左右转头方向对不对（不用真的动你的鼠标）
+// 自检用：暂停待机小动作 + 立刻结束正在播的那个。
+// 视线跟随在播小动作时是被压掉的（`!action` 守卫），不静音的话那条断言
+// 会随「恰好赶上它在打哈欠」时红时绿。
+window.__petQuiet = (on) => {
+  if (on) { pauseIdle(); action = null } else { resumeIdle() }
+  return { busy: !!action }
+}
 window.__petCursor = (x, y) => { cursorPt = { x, y }; return cursorPt }
 // 自检用：往弹簧里灌一个极端冲量，验证安全阀真的会拦住（复现「压成一坨」那条路）
 window.__petPoseKick = (sqY, sqX) => { V.sqY += sqY; V.sqX += sqX; return { vSqY: V.sqY, vSqX: V.sqX } }

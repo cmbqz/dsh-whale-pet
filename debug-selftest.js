@@ -800,7 +800,11 @@ module.exports = async function runSelfTest(win, ctx) {
     // 这里直接把「光标在哪」钉死，不用真的去动用户的鼠标。
     const gaze = await exec(`(async () => {
       const w = (ms) => new Promise(r => setTimeout(r, ms))
+      // 先静音待机小动作：它正在打哈欠/挠头时视线是被压掉的，
+      // 不静音这条会随「恰好赶上」时红时绿（真机上其实是对的）
+      window.__petQuiet(true)
       window.__petSetState('stand')
+      await w(120)
       const px = window.screenX + window.innerWidth - 93
       const py = window.screenY + window.innerHeight - 118
       window.__petCursor(px - 380, py); await w(650)
@@ -808,6 +812,7 @@ module.exports = async function runSelfTest(win, ctx) {
       window.__petCursor(px + 380, py); await w(650)
       const right = window.__petGaze()
       window.__petCursor(px, py); await w(400)
+      window.__petQuiet(false)
       return { left: left.ry, right: right.ry, hasCursor: !!left.cursor, clamps: right.clamps }
     })()`)
     push('鼠标在左边会往左转、在右边往右转（视线跟随）',
@@ -863,7 +868,7 @@ module.exports = async function runSelfTest(win, ctx) {
       fat.a1 === 'yawn' && fat.a2 === 'rubEyes', '依次播到 ' + fat.a1 + ' / ' + fat.a2)
     push('摸头能把疲惫值往回拉（照顾它=回血）', fat.after < fat.before - 0.02,
       '摸头前 ' + fat.before.toFixed(2) + ' → 摸头后 ' + fat.after.toFixed(2))
-    // ── 16. 高峰上班：只有峰时才坐桌前，谷时收牌子 ──────────
+    // ── 16. 头顶胶囊：峰时报「这一班过了多少」，谷时报「在休息」 ──────
     const work = await exec(`(async () => {
       const w = (ms) => new Promise(r => setTimeout(r, ms))
       const orig = window.__petWork().urge > 0
@@ -871,23 +876,43 @@ module.exports = async function runSelfTest(win, ctx) {
       const urgePeak = window.__petWork().urge
       window.__petSetState('work')
       await w(500)
+      // 这 500ms 里可能正好来了一次快照，把 peak 刷回真实的谷时；
+      // 读之前再钉一次，否则这条断言会随「跑自检时是不是工作日」时红时绿
+      window.__petSetPeak(true)
       const onDuty = window.__petWork()
+      // 这一班过了 45 分钟、还剩 135 分钟 → 条子该走到 25%（不是「花了多少钱」）
+      const quarter = window.__petShift(45, 135)
+      // 刚坐下那一刻 → 0%
+      const justIn = window.__petShift(0, 180)
+      // 还剩 5 分钟 → 文案该换成「快下班了」
+      const ending = window.__petShift(175, 5)
       window.__petSetPeak(false)
       const urgeValley = window.__petWork().urge
       window.__petSetState('stand')
       await w(400)
+      window.__petSetPeak(false)
       const offDuty = window.__petWork()
       window.__petSetPeak(orig)
-      return { urgePeak, urgeValley, onDuty, offDuty }
+      return { urgePeak, urgeValley, onDuty, quarter, justIn, ending, offDuty }
     })()`)
     push('高峰时段会去「上班」（峰时才有上班欲望）',
       work.urgePeak > 0 && work.urgeValley === 0,
       '峰时权重 ' + work.urgePeak + ' / 谷时 ' + work.urgeValley)
-    push('上班时头顶亮出「上班中」进度条，换回站姿就收掉',
+    push('上班时头顶亮出胶囊，写的是「上班中」',
       work.onDuty.barHidden === false && work.onDuty.clip === 'work' &&
-      work.offDuty.barHidden === true,
-      '上班 clip=' + work.onDuty.clip + ' 条=' + (work.onDuty.barHidden ? '藏' : '显示') +
-      ' · 站姿 条=' + (work.offDuty.barHidden ? '藏' : '显示'))
+      work.onDuty.rest === false && !!work.onDuty.label,
+      'clip=' + work.onDuty.clip + ' 文案「' + work.onDuty.label + '」')
+    push('进度按「这一班过去多少」算，不跟花费挂钩',
+      work.quarter.pct === '25%' && work.quarter.width === '25%' && work.justIn.pct === '0%',
+      '过了 45/180 分 → ' + work.quarter.pct + '（条 ' + work.quarter.width + '）' +
+      '，刚开始 → ' + work.justIn.pct)
+    push('最后十分钟文案换成「快下班了」',
+      work.ending.label !== work.quarter.label && work.ending.pct === '97%',
+      '剩 5 分钟 → 「' + work.ending.label + '」' + work.ending.pct)
+    push('谷时不收胶囊，改成写「休息中」且不显示百分比',
+      work.offDuty.barHidden === false && work.offDuty.rest === true &&
+      work.offDuty.pct === '' && !!work.offDuty.label,
+      '谷时 「' + work.offDuty.label + '」，条=' + (work.offDuty.pct || '无'))
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
   } finally {

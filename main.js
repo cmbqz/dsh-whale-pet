@@ -537,9 +537,50 @@ function minutesToSwitch(now = new Date()) {
   return 0
 }
 
+/**
+ * 北京墙上时间 → 真实 epoch。
+ * bj 是「本地字段正好等于北京墙上时间」的 Date，反推真实时刻要减掉那段平移量。
+ * 用 t.getTimezoneOffset() 而不是 now 的，是为了跨夏令时边界时也对得上。
+ */
+function bjWallToEpoch(bj, h, mi) {
+  const t = new Date(bj.getFullYear(), bj.getMonth(), bj.getDate(), h, mi, 0, 0)
+  return t.getTime() - (t.getTimezoneOffset() + 480) * 60000
+}
+
+/** 谷时到底是哪一种「不上班」——胶囊上写「午休 / 下班了 / 周末休息」全靠它 */
+function valleyKindAt(bj) {
+  if (HOLIDAY_VALLEY[bjDayKey(bj)]) return 'holiday'
+  const day = bj.getDay()
+  if (day === 0 || day === 6) return 'weekend'
+  const h = bj.getHours() + bj.getMinutes() / 60
+  if (h < 7) return 'night'      // 凌晨：它在睡觉，不是在「等上班」
+  if (h < 9) return 'before'
+  if (h < 14) return 'lunch'     // 只有 12:00-14:00 会走到这里
+  return 'after'                 // 18:00 之后
+}
+
 function pricingState(now = new Date()) {
-  const peak = isPeakAt(beijingNow(now))
-  return { peak, minutesToSwitch: minutesToSwitch(now) }
+  const bj = beijingNow(now)
+  const peak = isPeakAt(bj)
+  const out = {
+    peak,
+    minutesToSwitch: minutesToSwitch(now),
+    // 谷时才有意义；峰时段是 null
+    valleyKind: peak ? null : valleyKindAt(bj)
+  }
+  // 当前这一班的起止时刻：渲染层拿它自己按 Date.now() 算进度，
+  // 不必等下一次轮询才动，条子才能一秒一格地走
+  if (peak) {
+    const h = bj.getHours() + bj.getMinutes() / 60
+    for (const [from, to] of PEAK_WINDOWS) {
+      if (h >= from && h < to) {
+        out.shiftStart = bjWallToEpoch(bj, from, 0)
+        out.shiftEnd = bjWallToEpoch(bj, to, 0)
+        break
+      }
+    }
+  }
+  return out
 }
 
 // ── 账本读取 ────────────────────────────────────────────────
@@ -1286,6 +1327,12 @@ function createWindow() {
           if (poseShot) {
             await win.webContents.executeJavaScript(`window.__petSetState('${mode}')`)
             await new Promise((r) => setTimeout(r, 1200))
+            // 上班截图要连「上班中 25%」一起截：周六截图时真实峰谷是谷价，
+            // 而且中途来一次快照就会把 peak 刷回去，所以要掐在最后一刻钉
+            if (mode === 'work') {
+              await win.webContents.executeJavaScript(`window.__petSetPeak(true); window.__petShift(45, 135)`)
+              await new Promise((r) => setTimeout(r, 120))
+            }
           }
           // 朝左走 / 被拎起来：这两个状态帧不一样，单独截来核对
           if (mode === 'walkleft') {

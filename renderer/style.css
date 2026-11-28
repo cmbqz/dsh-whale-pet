@@ -147,6 +147,7 @@ html, body {
   white-space: nowrap;
   pointer-events: none;
   z-index: 9;
+  transition: bottom 0.22s ease;
   animation: wbIn 0.28s ease;
 }
 
@@ -170,6 +171,20 @@ html, body {
 }
 
 #workBar .wb-p { font-weight: 700; font-variant-numeric: tabular-nums; }
+
+/* 谷时：条子和百分比都收掉，只留一句「休息中」。浅灰底是为了不抢注意力——
+   它一整天都挂在那儿，深靛蓝会像警示灯。 */
+#workBar.rest {
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(120, 140, 200, 0.32);
+  box-shadow: 0 2px 8px rgba(43, 58, 103, 0.1);
+  color: #6b7899;
+  font-weight: 500;
+  letter-spacing: 0.2px;
+}
+
+#workBar.rest .wb-t,
+#workBar.rest .wb-p { display: none; }
 
 @keyframes wbIn {
   from { opacity: 0; transform: translateX(50%) translateY(4px); }
