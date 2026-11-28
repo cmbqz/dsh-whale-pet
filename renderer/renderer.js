@@ -290,6 +290,7 @@ let skinClips = {}          // clip -> [已抠好未缩放的 canvas]
 let skinMax = { w: 0, h: 0 }
 let tintFilter = ''         // 配色变体：'hue-rotate(32deg) saturate(1.18)…'
 let curClipName = 'stand'
+let lastSquashAt = 0        // 上一次「落位压缩」的时间，防止切帧风暴把纵向压到 0
 let clipFrame = 0
 let clipT = 0
 const spriteCache = new Map()   // 'clip#idx' -> { canvas, w, h, ox, oy, slack }
@@ -415,13 +416,18 @@ function setClip(name) {
   curClipName = next
   clipFrame = 0
   clipT = 0
+  // 落位压缩加冷却：帧组一旦在两个姿势之间反复横跳（贴边掉头、拎起来又放下），
+  // 每次切帧都往 V.sqY 里塞 -0.55，几十帧下来纵向缩放就被压到 0，
+  // 屏幕上变成「一扁、一坨、一片」。180ms 一次，够用手感，不会攒成雪崩。
+  const canSquash = Date.now() - lastSquashAt > 180
   // 硬切，不做交叉淡入。
   // 原来 130ms 淡入会让「上一张帧」和「这一张帧」同时以半透明画在画布上：
   // 侧身走路叠侧身走路 = 四条腿，走路叠趴下 = 重影。两套姿势的轮廓差得越远，
   // 叠出来越像鬼片。真帧本来就该像翻页一样切，靠下面的「落位压缩」补手感。
   useSprite(curClipName, 0, true)
-  if (prev && prev !== next) {
+  if (prev && prev !== next && canSquash) {
     // 落位：新姿势落地时轻轻一压再弹回来，切帧才不显得「啪」一下
+    lastSquashAt = Date.now()
     V.sqY -= 0.55
     V.sqX += 0.32
     V.sink += 1.8
@@ -574,35 +580,90 @@ function syncSizeUI() {
   if (sizeVal) sizeVal.textContent = pct + '%'
 }
 
-/** 舞台高度跟着气泡实际高度走：气泡永不被窗口裁掉一半 */
+/**
+ * 面板区所有「浮在角色上方」的块。
+ * 这里以前只算 bubble / detail，结果 Agent 编辑卡（#agentEditor）打开时
+ * 窗口不跟着长，卡片上半截（名字、程序两行 + 顶部边框）直接被窗口边缘切掉，
+ * 看起来就是「框框直接没了，只剩几颗按钮飘着」。现在谁开着算谁。
+ */
+function panelRegions() {
+  return [bubble, detail, agentEditor, modelEditor]
+    .filter((el) => el && !el.classList.contains('hidden'))
+}
+
+/**
+ * 面板区最高的一条边（相对舞台底部）。
+ * 不能只看 offsetHeight：编辑卡是浮在气泡上方的，它的 bottom 会随气泡高度变化，
+ * 只按高度算窗口就会给矮，卡片顶边又被窗口切掉。
+ */
+function panelTop() {
+  let top = 0
+  for (const el of panelRegions()) {
+    const bottom = parseFloat(getComputedStyle(el).bottom)
+    top = Math.max(top, (isFinite(bottom) ? bottom : 272) + el.offsetHeight)
+  }
+  return top
+}
+
+/** 舞台高度跟着面板实际高度走：面板永不被窗口裁掉一半 */
 function updateStageHeight() {
-  const content = Math.max(
-    bubble.classList.contains('hidden') ? 0 : bubble.offsetHeight,
-    detail.classList.contains('hidden') ? 0 : detail.offsetHeight
-  )
-  const h = Math.max(STAGE_BASE_H, 288 + content + 12)
+  const top = panelTop()
+  const h = top > 0 ? Math.max(STAGE_BASE_H, top + 28) : STAGE_BASE_H
   if (Math.abs(h - stage.clientHeight) > 2) {
     stage.style.height = h + 'px'
   }
   return h
 }
 
-/** 把面板实际高度报给主进程，让窗口长到刚好装下 */
+/** 把面板实际高度报给主进程，让窗口长到刚好装下（口径和主进程 PANEL_BASE_H 对齐） */
 function reportPanelHeight() {
-  const visible = !detail.classList.contains('hidden') ? detail
-    : !bubble.classList.contains('hidden') ? bubble
-      : null
-  if (!visible) { window.pet.setPanelHeight(0); return }
-  window.pet.setPanelHeight(visible.offsetHeight + 12)
+  const top = panelTop()
+  if (!top) { window.pet.setPanelHeight(0); return }
+  window.pet.setPanelHeight(Math.max(1, Math.round(top - 272 + 12)))
 }
 
 /** 布局稳定后统一做一次自适配（两次 RAF，等字体和换行都算完） */
 function relayout() {
   requestAnimationFrame(() => {
     updateStageHeight()
-    requestAnimationFrame(reportPanelHeight)
+    requestAnimationFrame(() => { reportPanelHeight(); syncBounds(true) })
   })
 }
+
+/**
+ * 窗口尺寸自愈。
+ * 主进程和渲染层偶尔会失去同步：面板已经展开，窗口却还停在收起尺寸，
+ * 表现就是气泡左半边连同描边框被窗口边缘切掉（用户看到「框框直接没了」）。
+ * 这里每 1.2s 对一次账，尺寸不对就请主进程按右下角锚点重设一次。
+ */
+let lastBoundsSync = 0
+function expectedWindow() {
+  const top = panelTop()
+  const open = top > 0
+  // 收起态与主进程 PET_W / PET_H 一致；展开态才是 PANEL_W 那一档
+  const baseW = open ? 344 : 262
+  const contentH = open ? Math.max(1, Math.round(top - 272 + 12)) : 0
+  const baseH = open ? 288 + contentH : 340
+  return {
+    w: Math.round(baseW * curScale),
+    h: Math.round(baseH * curScale),
+    open,
+    contentH
+  }
+}
+
+function syncBounds(force) {
+  const now = Date.now()
+  if (!force && now - lastBoundsSync < 1200) return
+  const want = expectedWindow()
+  if (!force
+    && Math.abs(window.innerWidth - want.w) <= 3
+    && Math.abs(window.innerHeight - want.h) <= 8) return
+  lastBoundsSync = now
+  window.pet.syncBounds({ open: want.open, contentH: want.contentH })
+}
+
+setInterval(() => syncBounds(false), 1200)
 
 // ── 数字格式化 ──────────────────────────────────────────
 const money = (n) => (typeof n === 'number' && isFinite(n) ? '¥' + n.toFixed(2) : '—')
@@ -1251,8 +1312,58 @@ function stepSpring(dt, key) {
   if (Math.abs(T[key] - P[key]) < 0.002 && Math.abs(V[key]) < 0.02) { P[key] = T[key]; V[key] = 0 }
 }
 
+/**
+ * 姿态安全阀：弹簧是纯数值系统，一次 NaN 或者一串冲量叠加，
+ * 就能把 sqY 推到 0 附近 —— 屏幕上看就是「压成一扁、一坨、一片」，
+ * 而且因为它贴着 0 抖动，看起来像永久卡住。
+ * 每帧积分完都夹一次：宁可少一点物理感，也不能让它变成一张纸。
+ */
+const POSE_LIMIT = {
+  sqX: [0.55, 1.65],
+  sqY: [0.60, 1.50],
+  sink: [-130, 70],
+  lean: [-130, 130],
+  bend: [-60, 60],
+  shiftX: [-46, 46]
+}
+let poseClampCount = 0
+/** 目标值里混进 NaN 的话，弹簧会把它一直放大下去（P 永远回不来）。先修目标。 */
+function sanitizeTargets() {
+  for (const k in SPRING) {
+    if (!isFinite(T[k])) {
+      T[k] = isFinite(P[k]) ? P[k] : ((k === 'sqX' || k === 'sqY') ? 1 : 0)
+      poseClampCount++
+    }
+  }
+}
+function safePose() {
+  for (const k in POSE_LIMIT) {
+    const lim = POSE_LIMIT[k]
+    // NaN 会写进 transform 字符串，浏览器直接判定整串非法 → 保留上一帧的姿势，
+    // 于是画面就停在「被压扁的那一下」，再也不动。先救回有限值。
+    if (!isFinite(P[k])) { P[k] = isFinite(T[k]) ? T[k] : lim[1]; V[k] = 0 }
+    if (!isFinite(V[k])) V[k] = 0
+    if (P[k] < lim[0]) { P[k] = lim[0]; if (V[k] < 0) V[k] = 0; poseClampCount++ }
+    else if (P[k] > lim[1]) { P[k] = lim[1]; if (V[k] > 0) V[k] = 0; poseClampCount++ }
+    if (V[k] > 6) V[k] = 6
+    else if (V[k] < -6) V[k] = -6
+  }
+}
+
+/** 写进 transform 前兜一层：NaN / Infinity 一律替换成安全值 */
+const fin = (v, d) => (isFinite(v) ? v : d)
+
+let frameErrors = 0
 function tick(now) {
   requestAnimationFrame(tick)
+  // 一帧里抛出异常的话，后面的姿势写入会被整段跳过，画面就冻在最后一帧的形变上。
+  // 包一层，坏一帧也别把整只宠物冻成一张纸。
+  try { frameStep(now) } catch (e) {
+    if (frameErrors < 5) { frameErrors++; console.error('帧循环异常:', e && e.stack || e) }
+  }
+}
+
+function frameStep(now) {
   let dt = (now - lastFrameT) / 1000
   lastFrameT = now
   if (!isFinite(dt) || dt <= 0) dt = 0.016
@@ -1380,7 +1491,9 @@ function tick(now) {
   }
 
   // ④ 弹簧
+  sanitizeTargets()
   for (const k in SPRING) stepSpring(dt, k)
+  safePose()                              // 夹住形变范围，杜绝「压成一张纸」
   // 旋转走直连：弹簧追角度会在结束时「回弹倒转」，看起来像被弹回去
   P.spin = spinTarget
 
@@ -1430,11 +1543,11 @@ function tick(now) {
   if (whalePose.style.transformOrigin !== originY) whalePose.style.transformOrigin = originY
 
   whalePose.style.transform =
-    'translate3d(' + s.shiftX.toFixed(2) + 'px,' + s.sink.toFixed(2) + 'px,0)' +
-    ' rotate(' + (s.lean + s.spin).toFixed(2) + 'deg)' +
-    ' rotateY(' + (s.ry + rySpin).toFixed(2) + 'deg)' +
-    ' rotateX(' + s.rx.toFixed(2) + 'deg)' +
-    ' scale(' + (s.sqX * dirX).toFixed(4) + ',' + s.sqY.toFixed(4) + ')'
+    'translate3d(' + fin(s.shiftX, 0).toFixed(2) + 'px,' + fin(s.sink, 0).toFixed(2) + 'px,0)' +
+    ' rotate(' + fin(s.lean + s.spin, 0).toFixed(2) + 'deg)' +
+    ' rotateY(' + fin(s.ry + rySpin, 0).toFixed(2) + 'deg)' +
+    ' rotateX(' + fin(s.rx, 0).toFixed(2) + 'deg)' +
+    ' scale(' + fin(s.sqX * dirX, 1).toFixed(4) + ',' + fin(s.sqY, 1).toFixed(4) + ')'
 
   // 影子跟着身体一起变；被拎起来时离地，影子要缩小、变淡
   const spread = Math.max(0.55, Math.min(1.9, s.sqX / Math.max(0.5, s.sqY)))
@@ -1919,14 +2032,22 @@ function openAgentEditor(id) {
   ;[...segKind.children].forEach((b) => b.classList.toggle('on', b.dataset.kind === kind))
   agentDelete.classList.toggle('hidden', !p)
   agentEditor.classList.remove('hidden')
+  // 默认浮到气泡上方整块显示（压在气泡下半截上会露出半行「模型」，像界面坏了）；
+  // 屏幕装不下时退回压在气泡上 —— 宁可挡住，也不能让卡片顶边跑出屏幕。
+  const bubbleH = bubble.classList.contains('hidden') ? 0 : bubble.offsetHeight
+  const above = 272 + bubbleH + 6
+  const fits = (above + agentEditor.offsetHeight) * curScale + 24 < (window.screen.availHeight || 900)
+  agentEditor.style.bottom = (fits ? above : 272) + 'px'
   agentName.focus()
   agentName.select()
+  relayout()                     // 编辑卡比气泡高，窗口要立刻长，否则顶边被切掉
 }
 
 function closeAgentEditor() {
   agentEditor.classList.add('hidden')
   editingProfileId = null
   resumeIdle()
+  relayout()
 }
 
 async function afterProfilesChanged() {
@@ -2041,15 +2162,15 @@ function openModelEditor() {
   modelInput.select()
   // 放在气泡上方，别盖住数据
   const bubbleH = bubble.classList.contains('hidden') ? 0 : bubble.offsetHeight
-  const stageH = stage.clientHeight || STAGE_BASE_H
-  const bottom = Math.min(272 + bubbleH + 6, stageH - 62)
-  modelEditor.style.bottom = Math.max(272, bottom) + 'px'
+  modelEditor.style.bottom = (272 + bubbleH + 6) + 'px'
+  relayout()
 }
 
 function closeModelEditor() {
   modelEditor.classList.add('hidden')
   if (selModel.value === '__custom') selModel.value = dsh.model || selModel.options[0].value
   resumeIdle()
+  relayout()
 }
 
 document.getElementById('modelOk').addEventListener('click', async () => {

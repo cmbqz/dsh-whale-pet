@@ -28,6 +28,8 @@ contextBridge.exposeInMainWorld('pet', {
   onCollapse: (cb) => ipcRenderer.on('ui:collapse', () => cb()),
   // 把面板实际高度报给主进程，窗口跟着长，气泡永远不被裁
   setPanelHeight: (h) => ipcRenderer.send('ui:panel-height', h),
+  // 尺寸对账：渲染层发现窗口和面板尺寸对不上时，请主进程按右下角锚点重设
+  syncBounds: (p) => ipcRenderer.send('ui:sync-bounds', p),
   showMenu: () => ipcRenderer.send('ui:show-menu'),
   onOpenPanel: (cb) => ipcRenderer.on('ui:open-panel', () => cb()),
   // 右键菜单直接指挥：walk / stretch / prone / sleep / stand

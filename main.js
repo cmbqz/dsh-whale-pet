@@ -1347,6 +1347,32 @@ ipcMain.on('ui:panel-height', (_e, h) => {
   if (expanded) applyBounds(true)
 })
 
+/**
+ * 渲染层发现「窗口尺寸 ≠ 面板需要的尺寸」时来对账（它每 1.2s 自查一次）。
+ * 典型现场：面板已经展开，窗口却还停在收起尺寸 → 气泡左边连同描边的框
+ * 被窗口边缘切掉，看着像「框框直接没了」。这里以右下角为锚点补齐尺寸。
+ * 加了两道闸：连续 3 次设不成（比如屏幕本身就装不下）就停 60s，防止反复重排抖动。
+ */
+let syncStuck = 0
+let syncIgnoreUntil = 0
+ipcMain.on('ui:sync-bounds', (_e, p) => {
+  if (!win || win.isDestroyed() || Date.now() < syncIgnoreUntil) return
+  const v = Math.round(Number(p && p.contentH) || 0)
+  if (v > 0 && Math.abs(v - panelContentH) >= 4) panelContentH = v
+  const open = !!(p && p.open)
+  const { w, h } = dimsFor(open)
+  const b = win.getBounds()
+  expanded = open
+  if (Math.abs(b.width - w) <= 1 && Math.abs(b.height - h) <= 1) { syncStuck = 0; return }
+  config.ax = b.x + b.width
+  config.ay = b.y + b.height
+  applyBounds(open)
+  const nb = win.getBounds()
+  if (Math.abs(nb.width - w) > 1 || Math.abs(nb.height - h) > 1) {
+    if (++syncStuck >= 3) { syncStuck = 0; syncIgnoreUntil = Date.now() + 60 * 1000 }
+  } else syncStuck = 0
+})
+
 // 角色上右键 → 快捷菜单
 ipcMain.on('ui:show-menu', () => {
   if (!win) return
