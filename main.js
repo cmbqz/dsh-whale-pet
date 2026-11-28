@@ -188,6 +188,24 @@ function loadConfig() {
     config = { ...DEFAULT_CONFIG }
   }
   if (migrated) saveConfig()
+
+  // 自检被强杀（超时 / Ctrl+C）时来不及恢复，会在用户目录留下一个回滚点。
+  // 这里把它兑现，免得用户下次打开看到一片「—」（停在 WorkBuddy 档上）。
+  try {
+    const rb = path.join(path.dirname(target), 'selftest-rollback.json')
+    if (fs.existsSync(rb)) {
+      try {
+        const snap = JSON.parse(fs.readFileSync(rb, 'utf8'))
+        if (snap && snap.activeProfile && config.profiles.some((p) => p.id === snap.activeProfile) &&
+          config.activeProfile !== snap.activeProfile) {
+          config.activeProfile = snap.activeProfile
+          saveConfig()
+        }
+      } finally {
+        fs.unlinkSync(rb)      // 不管内容好坏，都只兑现一次
+      }
+    }
+  } catch { /* 回滚点坏了就当没有 */ }
 }
 
 function saveConfig() {
@@ -196,6 +214,45 @@ function saveConfig() {
     fs.mkdirSync(path.dirname(f), { recursive: true })
     fs.writeFileSync(f, JSON.stringify(config, null, 2), 'utf8')
   } catch { /* 配置写不进去不影响主流程 */ }
+}
+
+// ── 情绪存档 ────────────────────────────────────────────────
+// 单独一个文件，不塞进 config.json：情绪几十秒就变一次，走 updateConfig 会
+// 连带广播 config:changed（重排窗口、重刷菜单），纯属浪费。
+// 只存三个量和时间戳，读的时候按离线时长衰减 —— 关掉一晚上再打开，
+// 它不该还记着昨天被你摸了多少次。
+const MOOD_FILE = () => path.join(path.dirname(configPath()), 'mood.json')
+let moodSaveTimer = null
+let moodPending = null
+
+function readMood() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(MOOD_FILE(), 'utf8'))
+    return {
+      pet: Number(raw.pet) || 0,
+      annoy: Number(raw.annoy) || 0,
+      bore: Number(raw.bore) || 0,
+      at: Number(raw.at) || 0
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeMood(m) {
+  moodPending = m
+  clearTimeout(moodSaveTimer)
+  // 拖动/抚摸是高频事件，攒 3 秒再落盘
+  moodSaveTimer = setTimeout(() => {
+    const data = moodPending
+    moodPending = null
+    if (!data) return
+    try {
+      const f = MOOD_FILE()
+      fs.mkdirSync(path.dirname(f), { recursive: true })
+      fs.writeFileSync(f, JSON.stringify({ ...data, at: Date.now() }), 'utf8')
+    } catch { /* 写不进去不影响主流程 */ }
+  }, 3000)
 }
 
 /** 托盘里改设置：存盘 + 刷新菜单 + 通知界面 */
@@ -1215,6 +1272,24 @@ function createWindow() {
             await win.webContents.executeJavaScript(`window.__petSetState('${mode}')`)
             await new Promise((r) => setTimeout(r, 1200))
           }
+          // 朝左走 / 被拎起来：这两个状态帧不一样，单独截来核对
+          if (mode === 'walkleft') {
+            await win.webContents.executeJavaScript(`window.__petSetState('crawl'); window.__petSetDir(-1)`)
+            await new Promise((r) => setTimeout(r, 1000))
+          }
+          if (mode === 'lift') {
+            await win.webContents.executeJavaScript(`(async () => {
+              window.__petSetState('stand')
+              await new Promise((r) => setTimeout(r, 500))
+              window.__petLift(true)
+            })()`)
+            await new Promise((r) => setTimeout(r, 800))
+          }
+          // 翻跟头：转到一半时截图，专门看会不会切进桌面 / 有没有穿模
+          if (mode === 'roll') {
+            await win.webContents.executeJavaScript(`window.__petAction('roll')`)
+            await new Promise((r) => setTimeout(r, 500))
+          }
           if (wantOpen) {
             const fn = mode === 'detail' ? '__petOpenDetail' : '__petOpen'
             await win.webContents.executeJavaScript(`window.${fn} && window.${fn}()`)
@@ -1241,7 +1316,7 @@ function createWindow() {
           const shotName = mode === 'detail' ? 'shot-detail.png'
             : mode === 'skins' ? 'shot-skins.png'
               : mode === 'agent' ? 'shot-agent.png'
-              : poseShot ? 'shot-' + mode + '.png'
+              : (poseShot || mode === 'walkleft' || mode === 'lift' || mode === 'roll') ? 'shot-' + mode + '.png'
                 : wantOpen ? 'shot-open.png' : 'shot.png'
           fs.writeFileSync(path.join(__dirname, shotName), image.toPNG())
           console.log('截图已保存:', shotName)
@@ -1445,6 +1520,12 @@ ipcMain.on('pet:walk-stop', () => walkStop())
 
 // ── 数据 IPC ────────────────────────────────────────────────
 ipcMain.handle('data:get', async () => getSnapshot())
+ipcMain.handle('mood:get', () => readMood())
+ipcMain.handle('mood:set', (_e, m) => {
+  if (!m || typeof m !== 'object') return false
+  writeMood({ pet: Number(m.pet) || 0, annoy: Number(m.annoy) || 0, bore: Number(m.bore) || 0 })
+  return true
+})
 ipcMain.handle('config:get', () => ({ ...config }))
 ipcMain.handle('config:set', (_e, patch) => {
   // profiles / activeProfile 也要过一遍收拾，别让人从界面传个半成品进来
@@ -1972,4 +2053,14 @@ app.on('child-process-gone', (_e, d) => trace('child-gone', JSON.stringify(d)))
 app.on('before-quit', () => {
   const st = new Error('quit-trace').stack || ''
   trace('quit', st.split('\n').slice(2, 7).join(' | '))
+  // 退出前把攒着的情绪立刻落盘，不然最后 3 秒的抚摸白摸
+  clearTimeout(moodSaveTimer)
+  if (moodPending) {
+    try {
+      const f = MOOD_FILE()
+      fs.mkdirSync(path.dirname(f), { recursive: true })
+      fs.writeFileSync(f, JSON.stringify({ ...moodPending, at: Date.now() }), 'utf8')
+      moodPending = null
+    } catch { /* 忽略 */ }
+  }
 })

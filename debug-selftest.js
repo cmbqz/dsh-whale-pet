@@ -50,6 +50,14 @@ module.exports = async function runSelfTest(win, ctx) {
     origActive = origCfg.activeProfile
     const wbP = (origCfg.profiles || []).find((p) => p.id === 'wb')
     origWbManual = wbP && wbP.manual ? wbP.manual.v : null
+    // 留一个回滚点：自检中途被强杀（超时 / Ctrl+C）时来不及收尾，
+    // 下次启动主进程会照着这个文件把连接目标放回去，不至于一打开全是「—」
+    try {
+      fs.writeFileSync(
+        path.join(ctx.app.getPath('userData'), 'selftest-rollback.json'),
+        JSON.stringify({ activeProfile: origActive, wbManual: origWbManual })
+      )
+    } catch { /* 拿不到目录就算了，不影响测试 */ }
     await wait(2600)
 
     const near = (v, want) => Math.abs(v - want) <= 3
@@ -594,11 +602,14 @@ module.exports = async function runSelfTest(win, ctx) {
     await wait(450)
     const walkSkin = await exec(`(() => {
       const s = window.__petSkin()
-      return { clip: s.clip, walkFrames: s.frames.walk || 0, hasWalk: s.clips.indexOf('walk') >= 0, state: window.__petState().state }
+      return { clip: s.clip, walkFrames: s.frames.walk || 0, leftFrames: s.frames.walk_l || 0,
+        hasWalk: s.clips.indexOf('walk') >= 0, state: window.__petState().state }
     })()`)
+    // 走动时放的是侧身帧；朝左走还可能是那套专门的朝左帧
     push('走动时切到侧身走路帧（不再拿正面图平移）',
-      walkSkin.hasWalk && walkSkin.clip === 'walk' && walkSkin.walkFrames >= 2,
-      'state=' + walkSkin.state + ' clip=' + walkSkin.clip + ' walk帧=' + walkSkin.walkFrames)
+      walkSkin.hasWalk && (walkSkin.clip === 'walk' || walkSkin.clip === 'walk_l') &&
+      walkSkin.walkFrames >= 2 && walkSkin.leftFrames >= 2,
+      'state=' + walkSkin.state + ' clip=' + walkSkin.clip + ' 右向帧=' + walkSkin.walkFrames + ' 左向帧=' + walkSkin.leftFrames)
 
     await exec(`window.pet.walkStop()`)
     await wait(400)
@@ -655,6 +666,71 @@ module.exports = async function runSelfTest(win, ctx) {
     push('抓手太多次会积攒烦躁', moodTest.after > moodTest.before + 3,
       'annoy ' + moodTest.before.toFixed(1) + ' → ' + moodTest.after.toFixed(1) + ' 心情=' + moodTest.mood)
 
+    // ── 13''. 朝左走路 / 悬空帧 / 情绪存档 ─────────────────
+    const moodOrig = await exec(`window.__petMood()`)
+
+    // 朝左走要用画好的朝左帧：翻转会把明暗一起翻过去
+    const leftWalk = await exec(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+      window.__petSetState('crawl')
+      await sleep(260)
+      window.__petSetDir(-1)
+      const left = []
+      for (let i = 0; i < 5; i++) { await sleep(130); left.push(window.__petSkin().clip) }
+      window.__petSetDir(1)
+      const right = []
+      for (let i = 0; i < 4; i++) { await sleep(130); right.push(window.__petSkin().clip) }
+      window.pet.walkStop()
+      await sleep(200)
+      return { left, right, hasLeft: (window.__petSkin().clips || []).includes('walk_l') }
+    })()`)
+    push('朝左走动用专门的朝左帧、朝右回落原帧',
+      leftWalk.hasLeft && leftWalk.left.every((c) => c === 'walk_l') && leftWalk.right.includes('walk'),
+      '朝左 ' + leftWalk.left.join(',') + ' ｜ 朝右 ' + leftWalk.right.join(','))
+
+    // 被拎起来要换悬空帧，放下要回原来的姿势
+    const liftClip = await exec(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+      window.__petSetState('stand')
+      await sleep(300)
+      window.__petLift(true)
+      await sleep(220)
+      const up = window.__petSkin().clip
+      window.__petLift(false)
+      await sleep(260)
+      return { up, down: window.__petSkin().clip }
+    })()`)
+    push('被拎起来换悬空帧、放下换回站姿',
+      liftClip.up === 'lift' && liftClip.down === 'stand',
+      '拎起=' + liftClip.up + ' 放下=' + liftClip.down)
+
+    // 情绪存档：写进去、等主进程防抖落盘、再读回来
+    const moodIO = await exec(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+      window.__petMoodSet({ pet: 4.2, annoy: 1.5, bore: 2 })
+      await sleep(3600)
+      return await window.pet.getMood()
+    })()`)
+    push('情绪能存盘并原样读回（关掉再开还认得你）',
+      !!moodIO && Math.abs(moodIO.pet - 4.2) < 0.01 && Math.abs(moodIO.annoy - 1.5) < 0.01,
+      JSON.stringify(moodIO))
+
+    // 离线衰减：睡一晚还在，出差一周就淡了，烦躁一律清零
+    const decay = await exec(`(() => {
+      const now = Date.now()
+      return {
+        night: window.__petMoodDecay({ pet: 8, annoy: 6, bore: 2, at: now - 8 * 3600e3 }),
+        week: window.__petMoodDecay({ pet: 8, annoy: 6, bore: 2, at: now - 7 * 24 * 3600e3 })
+      }
+    })()`)
+    push('情绪按离线时长打折：过夜还在、隔周变淡、烦躁清零',
+      decay.night.pet > 4 && decay.night.annoy === 0 && decay.week.pet < 0.3,
+      '过夜 pet=' + decay.night.pet.toFixed(1) + ' 隔周 pet=' + decay.week.pet.toFixed(2))
+
+    // 存档是真实用户目录里的文件，测完要放回去，别把假数据留给人
+    await exec(`window.__petMoodSet({ pet: ${moodOrig.pet}, annoy: ${moodOrig.annoy}, bore: ${moodOrig.bore} })`)
+    await wait(3600)
+
     // 「零 token」是这个程序的核心承诺：AI 台词必须默认关
     const ai = await exec(`window.pet.aiState()`)
     push('AI 台词默认关闭（零 token 承诺不变）', ai.on === false,
@@ -679,6 +755,8 @@ module.exports = async function runSelfTest(win, ctx) {
         await wait(300)
       } catch { /* 恢复失败也不能把自检结果丢掉 */ }
     }
+    // 顺利跑完就把回滚点删掉，别让下次启动白白改一遍配置
+    try { fs.unlinkSync(path.join(ctx.app.getPath('userData'), 'selftest-rollback.json')) } catch { /* 本来就没有 */ }
   }
 
   const total = results.length

@@ -13,6 +13,9 @@ contextBridge.exposeInMainWorld('pet', {
   // 配置
   getConfig: () => ipcRenderer.invoke('config:get'),
   setConfig: (patch) => ipcRenderer.invoke('config:set', patch),
+  // 情绪存档（关掉再打开还认得你）
+  getMood: () => ipcRenderer.invoke('mood:get'),
+  saveMood: (m) => ipcRenderer.invoke('mood:set', m),
   onConfig: (cb) => ipcRenderer.on('config:changed', (_e, cfg) => cb(cfg)),
 
   // 窗口行为

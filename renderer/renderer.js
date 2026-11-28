@@ -293,10 +293,8 @@ let curClipName = 'stand'
 let clipFrame = 0
 let clipT = 0
 const spriteCache = new Map()   // 'clip#idx' -> { canvas, w, h, ox, oy, slack }
-// 切姿势时的交叉淡入：上一张帧图在 130ms 内淡出，新姿势淡入。
-// 少了这一下，换姿势就是「啪」地换贴图——这是「僵硬」最直观的来源之一。
-let fadeFrom = null
-const FADE_MS = 130
+// 姿势过渡不用交叉淡入：两套姿势同时半透明叠着画出来就是「重影 / 四条腿」。
+// 现在改成硬切 + 落位压缩（见 setClip）。
 
 function buildTintFilter(tint) {
   if (!tint || typeof tint !== 'object') return ''
@@ -353,10 +351,6 @@ function useSprite(clip, idx, noFade) {
     spriteCache.get('stand#0')
   if (!hit) return false
   if (sprite === hit.canvas) return false
-  // 换的是「姿势」而不是「同一段动画的下一帧」时，让旧的那张淡出
-  if (!noFade && sprite) {
-    fadeFrom = { img: sprite, w: spriteW, h: spriteH, ox: spriteOX, oy: spriteOY, t: 1 }
-  }
   sprite = hit.canvas
   spriteW = hit.w
   spriteH = hit.h
@@ -367,10 +361,22 @@ function useSprite(clip, idx, noFade) {
 }
 
 /** 切姿势：有对应帧组就用，没有（比如 stretch）回落 stand */
-/** 侧身帧优先：正在走动时放侧身走路那组（自带朝向，翻面不会压扁）；
- *  停住就换回原地爬的帧。老皮套没有 walk 帧时一律回落 crawl / stand。 */
+/**
+ * 用哪一组帧。三层优先：
+ *   1. 被拎在半空 → 悬空帧（有的话）
+ *   2. 走动中 → 侧身走路帧，朝左用 walk_l、朝右用 walk（都自带朝向，不用翻转）
+ *   3. 其他 → 状态自己的帧
+ * 老皮套没有这些帧就一路回落，行为跟以前完全一样。
+ */
 function clipForState(name) {
-  if (name === 'crawl' && walking && skinClips.walk) return 'walk'
+  if (lifting && liftY > 6 && skinClips.lift) return 'lift'
+  // 只要窗口真的在桌面上挪，就该用侧身走路帧 —— 不管是「无聊去走走」还是「被你戳烦了躲开」
+  if (walking) {
+    // 朝左优先用画好的朝左帧；没有才靠 walk 翻转（翻转会把明暗一起翻过去）
+    if (crawlDir < 0) return skinClips.walk_l ? 'walk_l' : (skinClips.walk ? 'walk' : name)
+    if (skinClips.walk) return 'walk'
+    if (skinClips.walk_l) return 'walk_l'
+  }
   return name
 }
 
@@ -378,10 +384,21 @@ function setClip(name) {
   const want = clipForState(name)
   const next = skinClips[want] ? want : 'stand'
   if (next === curClipName && skinClips[next]) return
+  const prev = curClipName
   curClipName = next
   clipFrame = 0
   clipT = 0
-  useSprite(curClipName, 0)
+  // 硬切，不做交叉淡入。
+  // 原来 130ms 淡入会让「上一张帧」和「这一张帧」同时以半透明画在画布上：
+  // 侧身走路叠侧身走路 = 四条腿，走路叠趴下 = 重影。两套姿势的轮廓差得越远，
+  // 叠出来越像鬼片。真帧本来就该像翻页一样切，靠下面的「落位压缩」补手感。
+  useSprite(curClipName, 0, true)
+  if (prev && prev !== next) {
+    // 落位：新姿势落地时轻轻一压再弹回来，切帧才不显得「啪」一下
+    V.sqY -= 0.55
+    V.sqX += 0.32
+    V.sink += 1.8
+  }
 }
 
 /** 按当前 bend（弯）/ breath（呼吸）把身体分段画出来 */
@@ -412,14 +429,6 @@ function renderBody(bendPx, breathPx) {
       spriteOX + dx, spriteOY + sy + dy, spriteW, sh2
     )
   }
-
-  // 姿势过渡：上一张帧图淡出，新姿势淡入（同一段动画内部切帧不走这里）
-  if (fadeFrom) {
-    const a = Math.max(0, Math.min(1, fadeFrom.t))
-    ctx.globalAlpha = a
-    ctx.drawImage(fadeFrom.img, fadeFrom.ox, fadeFrom.oy, fadeFrom.w, fadeFrom.h)
-    ctx.globalAlpha = 1
-  }
 }
 
 // ── 皮套加载 ────────────────────────────────────────────
@@ -447,7 +456,6 @@ async function applySkin(id) {
 
   skinMeta = pack.meta
   tintFilter = buildTintFilter(skinMeta.tint)
-  fadeFrom = null                  // 换整套皮套不淡入，否则会看到新旧两套叠着
 
   const decoded = {}
   for (const [clip, urls] of Object.entries(pack.frames)) {
@@ -802,13 +810,18 @@ const POSES_ART = {
   prone:   { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
   supine:  { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
   sleep:   { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
-  crawl:   { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 }
+  crawl:   { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
+  // 悬空帧：四肢已经画成下垂的了，这里只留「被拎着」该有的摆动，不再拉长
+  lift:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 }
 }
 
 // 当前皮套哪些姿势是「真帧」（帧图与站姿不同）；没有的一律走 POSES 的硬凑变形
 let artPoses = {}
 function isArtPose(name) { return !!artPoses[name] }
 function basePose(name) {
+  // 屏幕上此刻放的是悬空帧 → 基础参数必须中性。
+  // 否则会在「已经画成垂着」的图上再压一次 prone 的 sqY 0.70，画得再对也被压扁。
+  if (curClipName === 'lift' && artPoses.lift) return POSES_ART.lift
   return (isArtPose(name) ? POSES_ART : POSES)[name] || POSES.stand
 }
 
@@ -835,6 +848,7 @@ let BREATH_V = 0
 // 松手给它一个向下的速度，落地压缩回弹，看起来才有重量。
 let lifting = false
 let liftY = 0         // 当前离地高度（正=抬起，画面上用 -liftY 表示向上）
+let liftHold = false  // 调试口专用：钉住「拎着」的状态，给自检和截图用
 let liftV = 0
 let dragVX = 0        // 水平拖动速度（px/帧），用来驱动摆荡
 let crawlDir = 1      // 爬行方向：1 向右 / -1 向左（角色跟着翻面）
@@ -904,11 +918,52 @@ function touchMood(zone) {
   } else {
     mood.pet += 0.5
   }
+  saveMoodSoon()
+}
+
+/**
+ * 关掉再打开还认得你。
+ * 存档只存三个量 + 时间戳，读回来先按「离开多久」打折：
+ *  - 亲密度半衰期 14 小时（睡一觉还在，出差三天就淡了）
+ *  - 烦躁一小时就忘干净（没人会把昨晚的火记到今天）
+ *  - 无聊反而会因为没人理而涨一点，但封顶 15，不至于一开机就先烦
+ */
+function decayOffline(saved) {
+  const at = Number(saved && saved.at) || 0
+  if (!at) return { pet: 0, annoy: 0, bore: 0 }
+  const hours = Math.max(0, (Date.now() - at) / 3600000)
+  const pet = Math.max(0, (Number(saved.pet) || 0)) * Math.pow(0.5, hours / 14)
+  const bore = Math.min(15, Math.max(0, (Number(saved.bore) || 0) * 0.5 + Math.min(9, hours * 0.35)))
+  return { pet, annoy: 0, bore }
+}
+
+async function loadMood() {
+  if (!window.pet.getMood) return
+  try {
+    const saved = await window.pet.getMood()
+    if (!saved) return
+    const m = decayOffline(saved)
+    mood.pet = m.pet
+    mood.annoy = m.annoy
+    mood.bore = m.bore
+    evalMood()
+  } catch { /* 读不到就当第一次见 */ }
+}
+
+// 攒着存：主进程那边还有 3 秒防抖，这里 20 秒推一次足够
+let moodSaveTimer = null
+function saveMoodSoon() {
+  if (moodSaveTimer || !window.pet.saveMood) return
+  moodSaveTimer = setTimeout(() => {
+    moodSaveTimer = null
+    try {
+      window.pet.saveMood({ pet: mood.pet, annoy: mood.annoy, bore: mood.bore })
+    } catch { /* 忽略 */ }
+  }, 2000)
 }
 
 /** 情绪影响「想不想动」：烦了就不爱搭理，无聊了就多爬 */
-function moodBiasedNext(name) {
-  if (curMood === 'annoyed') {
+function moodBiasedNext(name) {  if (curMood === 'annoyed') {
     if (name === 'crawl' && Math.random() < 0.6) return 'prone'
     if (name === 'stretch' && Math.random() < 0.5) return 'prone'
   } else if (curMood === 'bored') {
@@ -1079,12 +1134,49 @@ const ACCENT_FN = {
     const crouch = bump(0, 0.05, 4) + bump(0.45, 0.48, 4)
     return { sink: -air + crouch, sqY: 1 + air * 0.0022, sqX: 1 - air * 0.0012, lean: Math.sin(p * 9) * 2 }
   },
-  // 转一圈：起转先侧倾，转起来离心压扁
-  spin: (p) => ({ spin: 360 * easeInOut(p), sink: -7 * Math.sin(p * Math.PI), sqY: 1 + 0.05 * Math.sin(p * Math.PI), lean: 5 * Math.sin(p * Math.PI) }),
+  // 转一圈（绕自己竖轴转身，不是像指针那样在平面里绕）
+  spin: (p) => {
+    let e
+    if (p < 0.14) e = -0.06 * (p / 0.14)                        // 反向蓄力
+    else if (p < 0.84) e = -0.06 + 1.06 * easeInOut((p - 0.14) / 0.7)
+    else e = 1 - 0.05 * ((p - 0.84) / 0.16)                     // 落定回收
+    const air = Math.sin(Math.max(0, Math.min(1, (p - 0.1) / 0.68)) * Math.PI)
+    return {
+      ry: 360 * e, sink: -11 * air, sqY: 1 + 0.05 * air, sqX: 1 - 0.03 * air,
+      lean: 2.5 * Math.sin(p * Math.PI * 2), shiftX: 3 * Math.sin(p * Math.PI)
+    }
+  },
   // 摇晃：像重心没站稳
   sway: (p) => ({ lean: 8 * Math.sin(p * Math.PI * 2.3) * (1 - p * 0.5), shiftX: 4 * Math.sin(p * Math.PI * 2.3) }),
-  // 打滚：贴地滚一圈，过程中压得很扁
-  roll: (p) => ({ spin: -360 * easeInOut(p), lean: -5 * Math.sin(p * Math.PI), sink: -5 * Math.sin(p * Math.PI), sqY: 1 - 0.16 * Math.sin(p * Math.PI), sqX: 1 + 0.1 * Math.sin(p * Math.PI) }),
+  // 打滚：改成「跳起来翻一个跟头」。
+  // 原来是绕脚底原地匀速 360°——那一圈像钟表指针，而且转到一半人整个钻进桌面里，
+  // 所以看着「很人机」。现在：蹲一下蓄力 → 弹起来 → 空中翻 → 落地压一下。
+  roll: (p) => {
+    const ant = p < 0.14 ? p / 0.14 : 0                          // 起跳前的蹲
+    const ap = p < 0.14 ? 0 : (p < 0.84 ? (p - 0.14) / 0.7 : 1)
+    const air = Math.sin(ap * Math.PI)                           // 腾空弧线
+    const rec = p > 0.84 ? (p - 0.84) / 0.16 : 0                 // 落地余震
+    // 转速集中在腾空段，起跳和落地是稳的
+    const rp = Math.max(0, Math.min(1, (p - 0.16) / 0.6))
+    const deg = -360 * easeInOut(rp)
+    // 立绘一转，外接矩形就变宽变高 —— 不缩就会被画布边缘切掉半边身子。
+    // 按当前角度算出「刚好放得下」的缩放比，正好等于翻跟头时要收腿。
+    const th = Math.abs(deg) * Math.PI / 180
+    const c = Math.abs(Math.cos(th))
+    const s = Math.abs(Math.sin(th))
+    // 画布里角色四周本来就有透明留白，按外接矩形满算会缩过头（45° 时只剩 0.68，
+    // 看着像越翻越小）。取一半的修正量就够，既不出界也不会明显缩水。
+    const hard = Math.min(1 / (c + 1.379 * s), 1 / (c + 0.725 * s))
+    const fit = 1 - (1 - hard) * 0.5
+    return {
+      spin: deg,
+      sink: -air * 46 + ant * 5 + rec * 2,                       // 抬够高，翻转时才不会切进桌面
+      sqY: (1 - 0.08 * ant + 0.02 * air - 0.09 * rec) * fit,
+      sqX: (1 + 0.06 * ant - 0.02 * air + 0.07 * rec) * fit,
+      shiftX: 10 * Math.sin(Math.PI * p),
+      lean: -5 * air
+    }
+  },
   // 醒：抖一下精神
   wake: (p) => { const s = Math.sin(p * Math.PI); return { sqY: 1 + 0.12 * s, sink: -5 * s, lean: 4 * s } }
 }
@@ -1181,7 +1273,9 @@ function tick(now) {
   // ②' 提起 / 放下：拎着的时候被拉长、离地，随水平速度摆荡；松手自由落下
   {
     // 只按住没拖动时微微离地（被捏住），真拖起来才抬到 13px
-    const targetLift = dragging ? 13 : (lifting ? 5 : 0)
+    // 有悬空帧的皮套可以抬得更高：脚本来就画成垂着的，悬空 17px 才看得出离地
+    const artLift = !!(skinClips.lift && artPoses.lift)
+    const targetLift = (dragging || liftHold) ? (artLift ? 17 : 13) : (lifting ? 5 : 0)
     // 抬起快、落地有重力：下落时给一个额外加速度，才像「放下去」而不是慢慢飘回去
     const k = lifting ? 190 : 150
     const c = lifting ? 18 : 15
@@ -1209,15 +1303,20 @@ function tick(now) {
         }
       }
       T.sink -= liftY                        // 抬起来 → 向上（canvas 里 y 向下）
-      T.sqY += 0.055 * (liftY / 13)          // 被拎着拉长
-      T.sqX -= 0.032 * (liftY / 13)
+      if (!artLift) {
+        // 没有悬空帧才靠拉伸假装「被拎住」；有帧就别二次变形
+        T.sqY += 0.055 * (liftY / 13)
+        T.sqX -= 0.032 * (liftY / 13)
+      }
       T.lean += Math.max(-11, Math.min(11, -dragVX * 0.85))   // 往哪甩就往哪荡
       T.bend += Math.max(-10, Math.min(10, dragVX * 0.5))
       T.shiftX += Math.max(-7, Math.min(7, -dragVX * 0.5))
     } else if (liftY > 0.2) {
       T.sink -= liftY
-      T.sqY += 0.05 * (liftY / 13)
-      T.sqX -= 0.03 * (liftY / 13)
+      if (!artLift) {
+        T.sqY += 0.05 * (liftY / 13)
+        T.sqX -= 0.03 * (liftY / 13)
+      }
     } else {
       // 落地了：挣扎状态清空，下次被拎重新计
       mood.liftedAt = 0
@@ -1227,6 +1326,7 @@ function tick(now) {
 
   // ③ 一次性动作覆盖
   let spinTarget = 0
+  let rySpin = 0
   if (action) {
     const p = (now - action.t0) / action.dur
     if (p >= 1) {
@@ -1235,6 +1335,7 @@ function tick(now) {
       const patch = action.fn(Math.max(0, Math.min(1, p)))
       for (const k in patch) {
         if (k === 'spin') spinTarget += patch[k]          // 转多少就是多少，不交给弹簧
+        else if (k === 'ry') rySpin += patch[k]           // 绕竖轴：同样直连，弹簧追角度会回弹倒转
         else if (k === 'shiftX') T[k] += patch[k]
         else if (k === 'sqX' || k === 'sqY') T[k] = base[k] * patch[k]
         else T[k] = base[k] + patch[k]
@@ -1250,9 +1351,10 @@ function tick(now) {
   // ④' 走动 ↔ 停住 时换帧组（侧身走路 ↔ 原地爬）。
   //     放在这里每帧校正，是因为 enterState 里先 setPose 再改 walking，
   //     单靠那一次 setClip 会用到上一帧的旧值。
-  if (curState === 'crawl') {
-    const want = clipForState('crawl')
-    if (want !== curClipName && skinClips[want]) setClip('crawl')
+  // 帧组要跟着「走到哪边 / 有没有被拎起来」实时换，不能只在 enterState 时算一次
+  {
+    const want = clipForState(curState)
+    if (want !== curClipName && skinClips[want]) setClip(want)
   }
 
   // ⑤ 写姿势层：顺序是「先压、再转、最后落到地面上的位移」
@@ -1261,7 +1363,10 @@ function tick(now) {
   // 原来是把 dirX 从 1 缓动到 -1，中途必然经过 0 —— 横向缩放归零时角色被压成
   // 一条竖线，这就是「走动时变成一个纸片」的直接原因。改成瞬切 + 一次蹬地压缩，
   // 把突兀感变成「转身」这个动作本身。
-  const wantDir = curState === 'crawl' ? crawlDir : 1
+  // 用画好的「朝左」帧时不能再翻转 —— 翻了就变成朝右，还会把明暗一起翻过去。
+  // 只有靠翻转凑方向的老皮套（没有 walk_l）才用 -1。
+  const usingLeftArt = curClipName === 'walk_l'
+  const wantDir = (curState === 'crawl' && !usingLeftArt) ? crawlDir : 1
   if (wantDir !== dirX) {
     const turn = wantDir - dirX          // 本次要转多少（±2）
     dirX = wantDir
@@ -1284,10 +1389,14 @@ function tick(now) {
   P.ry += (ryTarget - P.ry) * Math.min(1, dt * 7)
   P.rx += (rxTarget - P.rx) * Math.min(1, dt * 7)
 
+  // 翻跟头的时候转动中心要挪到腰上：绕脚底转会把上半身甩进桌面里
+  const originY = (action && action.name === 'roll') ? '50% 58%' : '50% 100%'
+  if (whalePose.style.transformOrigin !== originY) whalePose.style.transformOrigin = originY
+
   whalePose.style.transform =
     'translate3d(' + s.shiftX.toFixed(2) + 'px,' + s.sink.toFixed(2) + 'px,0)' +
     ' rotate(' + (s.lean + s.spin).toFixed(2) + 'deg)' +
-    ' rotateY(' + s.ry.toFixed(2) + 'deg)' +
+    ' rotateY(' + (s.ry + rySpin).toFixed(2) + 'deg)' +
     ' rotateX(' + s.rx.toFixed(2) + 'deg)' +
     ' scale(' + (s.sqX * dirX).toFixed(4) + ',' + s.sqY.toFixed(4) + ')'
 
@@ -1321,14 +1430,9 @@ function tick(now) {
     else if (curClipName === 'lift') setClip(curState)
   }
 
-  if (fadeFrom) {
-    fadeFrom.t -= dt * 1000 / FADE_MS
-    if (fadeFrom.t <= 0) fadeFrom = null
-  }
-
-  // ⑥ 画布形变（降频；过渡期间不降频，否则淡入会一顿一顿）
+  // ⑥ 画布形变（降频绘制：姿势参数变化很慢，没必要每帧重画整张身子）
   drawAcc += dt * 1000
-  if (drawAcc >= DRAW_MS || fadeFrom) {
+  if (drawAcc >= DRAW_MS) {
     drawAcc = 0
     BEND_V = s.bend * 2.2
     BREATH_V = breathe * (curScale * (window.devicePixelRatio || 1)) * (asleep ? 1.0 : 1.4)
@@ -2020,6 +2124,11 @@ window.addEventListener('mouseleave', () => {
 
 // ── 视差：鼠标靠近时身体轻微朝光标倾，像在看你 ──────────
 let tiltRAF = 0
+/**
+ * 鼠标靠近时它不是只歪一下，而是「侧过身来看你」。
+ * 眼睛是画在图上的动不了，但身体转一点、重心偏一点，人就觉得它在看你。
+ * 只在光标进到窗口附近才算，走远了立刻归位（不然会一直歪着像坏了）。
+ */
 function updateTilt(cx, cy) {
   if (tiltRAF) return
   tiltRAF = requestAnimationFrame(() => {
@@ -2030,9 +2139,14 @@ function updateTilt(cx, cy) {
     const dy = cy - (r.top + r.height * 0.62)
     const dist = Math.hypot(dx, dy)
     if (dist > 320) { canvas.style.transform = ''; return }
-    const rot = Math.max(-3.4, Math.min(3.4, dx * 0.012))
+    // 越近转得越多；烦躁的时候故意别过头去（负数 = 反方向）
+    const bias = curMood === 'annoyed' ? -0.45 : 1
+    const rot = Math.max(-3.4, Math.min(3.4, dx * 0.012 * bias))
     const shift = Math.max(-3, Math.min(3, dx * 0.01))
-    canvas.style.transform = 'rotate(' + rot.toFixed(2) + 'deg) translateX(' + shift.toFixed(1) + 'px)'
+    const ry = Math.max(-9, Math.min(9, dx * 0.035 * bias))
+    canvas.style.transform =
+      'rotate(' + rot.toFixed(2) + 'deg) translateX(' + shift.toFixed(1) + 'px)' +
+      ' rotateY(' + ry.toFixed(2) + 'deg)'
   })
 }
 
@@ -2191,16 +2305,24 @@ whaleWrap.addEventListener('mousedown', (e) => {
       showSpeech(fill(pick(pool('patFace'))), 'love')
     }, 400)
   } else if (zone === 'hand') {
-    // 抓手：把手甩开（往点不到的那一侧甩）
+    // 抓手：把手甩开（往点不到的那一侧甩）；已经烦了就直接躲开
     react(() => {
       playAccent('sway')
+      if (curMood === 'annoyed' && dodgeAway(e.clientX)) {
+        showSpeech(fill(pick(pool('annoyed'))), 'warn')
+        return
+      }
       const r0 = whaleWrap.getBoundingClientRect()
       V.shiftX += (e.clientX < r0.left + r0.width / 2 ? -1 : 1) * 6
       showSpeech(fill(pick(pool('patHand'))), 'warn')
     }, 400)
   } else if (zone === 'foot') {
-    // 戳脚：缩腿，最痒
+    // 戳脚：缩腿，最痒；烦了同样会挪开
     react(() => {
+      if (curMood === 'annoyed' && dodgeAway(e.clientX)) {
+        showSpeech(fill(pick(pool('annoyed'))), 'warn')
+        return
+      }
       playAccent('hop')
       showSpeech(fill(pick(pool('patFoot'))), 'love')
       sound.crawl()
@@ -2214,9 +2336,23 @@ whaleWrap.addEventListener('mousedown', (e) => {
   }
 })
 
+/**
+ * 烦到一定程度会躲：从你戳的那一侧滑走几步，而不是站着一动不动让你继续戳。
+ * 只在允许走动、且面板没开着的时候才躲（面板开着时窗口不能乱跑）。
+ */
+function dodgeAway(cx) {
+  if (cfg.roam === false || bubbleOpen) return false
+  const r = whaleWrap.getBoundingClientRect()
+  const away = cx < r.left + r.width / 2 ? 1 : -1      // 戳左边就往右躲
+  crawlDir = away
+  walking = true                                        // 真的在挪，就该放走路帧
+  window.pet.walk(away, 900 + Math.random() * 800)
+  sound.crawl()
+  return true
+}
+
 /** 睡醒：先动一下再站起来，不是瞬间切换 */
-function wakeUp(withLine) {
-  if (curState !== 'sleep') return
+function wakeUp(withLine) {  if (curState !== 'sleep') return
   stopZzz()
   playAccent('wake')
   enterState('stand', withLine !== false)
@@ -2591,6 +2727,7 @@ if (btnSkinFolder) {
 async function boot() {
   cfg = await window.pet.getConfig()
   applyLang()                                   // 台词语言：跟系统或按配置
+  await loadMood()                              // 先认人，再决定用什么脸色对你
   applyScale(cfg.scale)
   await applySkin(cfg.skin || 'whale-maid')     // 先装皮套，后面 enterState 才有帧可切
   dsh = await window.pet.getDshSettings()
@@ -2599,6 +2736,11 @@ async function boot() {
 
   const data = await window.pet.getData()
   render(data)
+
+  // 无聊是「没人理」攒出来的，不摸它也会变，所以定时落盘一次
+  setInterval(() => {
+    try { window.pet.saveMood({ pet: mood.pet, annoy: mood.annoy, bore: mood.bore }) } catch { /* 忽略 */ }
+  }, 20000)
 
   // 拿了昨天/今天已经用掉多少 AI 额度（关着就是 0）
   window.pet.aiState().then((s) => {
@@ -2656,6 +2798,27 @@ window.__petSetState = (name) => { enterState(name, false); return curState }
 window.__petZone = (x, y) => hitZone(x, y)
 // 情绪：自检要看得到 pet / annoy / bore 三个量在动
 window.__petMood = () => ({ mood: curMood, pet: mood.pet, annoy: mood.annoy, bore: mood.bore, struggled: mood.struggled })
+// 自检要看情绪存档能不能往返，以及离线衰减算得对不对
+window.__petMoodSet = (m) => {
+  mood.pet = Number(m && m.pet) || 0
+  mood.annoy = Number(m && m.annoy) || 0
+  mood.bore = Number(m && m.bore) || 0
+  evalMood()
+  // 调试口要能立刻落盘（自检等着读回来），不走 saveMoodSoon 那 2 秒缓冲
+  try { window.pet.saveMood({ pet: mood.pet, annoy: mood.annoy, bore: mood.bore }) } catch { /* 忽略 */ }
+  return { ...window.__petMood() }
+}
+window.__petMoodDecay = (saved) => decayOffline(saved)
+// 自检 / 截图要验「拎起来会不会换悬空帧」，但合成鼠标事件拖不出真拖拽（会真的挪窗口）
+window.__petLift = (v) => {
+  liftHold = !!v
+  lifting = !!v
+  liftY = v ? 17 : 0
+  liftV = 0
+  return { lifting, liftY }
+}
+// 直接改朝向：验证朝左时换的是朝左那套帧（走动的实际位移在主进程，测试里不重复发起）
+window.__petSetDir = (d) => { crawlDir = d < 0 ? -1 : 1; return crawlDir }
 // 自检用合成点击时临时关掉「幽灵抓握」保护：合成事件不带真实按键状态，
 // 旁边真实鼠标一动就会被判成「松手了」，把点击吃掉（偶发失败的真因）
 window.__petGhostGuard = (v) => { ghostGuard = !!v; return ghostGuard }

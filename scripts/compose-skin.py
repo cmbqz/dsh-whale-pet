@@ -44,11 +44,16 @@ FRAMES = [
     ('walk_1.png',      'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T06-25-20.png', 'fit'),
     ('crawl_side.png',  'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T06-25-37.png', 'fit'),
     ('crawl_side_1.png', 'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T06-32-11.png', 'fit'),
+    # 朝左走：镜像翻转会把明暗也翻过去（光从哪边来会跟着反），所以真的画了一套
+    ('walk_l0.png', 'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T07-05-20.png', 'fit'),
+    ('walk_l1.png', 'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T07-06-20.png', 'fit'),
+    # 被拎在半空：脚离地、四肢下垂，比拿站姿硬拉长可信得多
+    ('lift.png',    'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T07-05-42.png', 'fit'),
 ]
 
 # 同一段动画的各帧必须用同一个缩放比，否则播起来会「呼吸」——忽大忽小
 SAME_SCALE_GROUPS = [('crawl_0.png', 'crawl_1.png'), ('walk_0.png', 'walk_1.png'),
-                     ('crawl_side.png', 'crawl_side_1.png')]
+                     ('crawl_side.png', 'crawl_side_1.png'), ('walk_l0.png', 'walk_l1.png')]
 
 
 def cut_white(im):

@@ -2,21 +2,52 @@
   "id": "whale-maid",
   "name": "鲸鱼女仆",
   "author": "DSH",
-  "version": "3.0.0",
-  "desc": "原版：蓝发白裙的鲸鱼女仆。走动时换侧身帧，趴/躺/睡/爬各有专门画好的姿势",
+  "version": "3.1.0",
+  "desc": "原版：蓝发白裙的鲸鱼女仆。走动时换侧身帧（左右各一套），趴/躺/睡/爬各有专门画好的姿势，被拎起来也有悬空帧",
   "fps": 6,
   "crop": false,
   "tint": null,
   "touch": {
-    "head": [0.30, 0.02, 0.40, 0.24],
-    "body": [0.30, 0.48, 0.40, 0.32]
+    "head": [
+      0.3,
+      0.02,
+      0.4,
+      0.24
+    ],
+    "body": [
+      0.3,
+      0.48,
+      0.4,
+      0.32
+    ]
   },
   "clips": {
-    "stand": ["stand.png"],
-    "prone": ["prone.png"],
-    "supine": ["supine.png"],
-    "sleep": ["sleep.png"],
-    "crawl": ["crawl_side.png", "crawl_side_1.png"],
-    "walk": ["walk_0.png", "walk_1.png"]
+    "stand": [
+      "stand.png"
+    ],
+    "prone": [
+      "prone.png"
+    ],
+    "supine": [
+      "supine.png"
+    ],
+    "sleep": [
+      "sleep.png"
+    ],
+    "crawl": [
+      "crawl_side.png",
+      "crawl_side_1.png"
+    ],
+    "walk": [
+      "walk_0.png",
+      "walk_1.png"
+    ],
+    "walk_l": [
+      "walk_l0.png",
+      "walk_l1.png"
+    ],
+    "lift": [
+      "lift.png"
+    ]
   }
 }
