@@ -132,8 +132,13 @@ const DEFAULT_CONFIG = {
   ai: false,               // 关着的时候一句模型都不调，仍然是零 token
   aiDailyLimit: 200,       // 每天最多说多少句（每句 = 一次 API 调用）
   aiCalls: 0,              // 今天已调用次数
-  aiSpent: 0,              // 今天它自己花掉的 ¥（按 usage 估）
-  aiDay: ''                // 上面两个数属于哪一天，跨天自动清零
+  aiSpent: 0,              // 今天它自己花掉的 ¥（按 usage 估，只对官方域名估）
+  aiDay: '',               // 上面两个数属于哪一天，跨天自动清零
+  // 接口和模型都可以换：只要对方是 OpenAI 兼容的 /chat/completions 就能用
+  // （硅基流动、Moonshot、本机 Ollama 的 http://127.0.0.1:11434/v1 都行）。
+  aiBaseUrl: 'https://api.deepseek.com',
+  aiModel: 'deepseek-chat',
+  metAt: 0                 // 第一次运行的时间戳：面板上「一起第 N 天」就靠它
 }
 
 let config = { ...DEFAULT_CONFIG }
@@ -190,6 +195,14 @@ function loadConfig() {
       config.roam = true
       migrated = true
     }
+
+    // 「一起第 N 天」的起点：老配置里没这个字段，第一次读到就记下这次启动
+    if (!Number(config.metAt)) { config.metAt = Date.now(); migrated = true }
+    // 配置文件是可以手改的，进来先收拾一遍，别让拼出来的地址是坏的
+    const nb = normalizeAiBase(config.aiBaseUrl)
+    config.aiBaseUrl = nb || AI_BASE_DEFAULT
+    config.aiModel = String(config.aiModel || '').trim().slice(0, 60) || AI_MODEL_DEFAULT
+    if (nb !== raw.aiBaseUrl && raw.aiBaseUrl !== undefined) migrated = true
   } catch {
     config = { ...DEFAULT_CONFIG }
   }
@@ -816,9 +829,45 @@ async function fetchBalanceFromApi() {
  *   api.deepseek.com 的 /chat/completions 只认 Bearer + API Key，
  *   拿会话 token 去调会直接被挡回来。官方没有开放「用账号身份调模型」。
  */
-const AI_MODEL = 'deepseek-chat'
+const AI_MODEL_DEFAULT = 'deepseek-chat'
+const AI_BASE_DEFAULT = 'https://api.deepseek.com'
 // DeepSeek 官方价（元 / 百万 token），[谷价, 峰价]。Flash 档：命中 0.02/0.04、未命中 1/2、输出 4/8
 const AI_PRICE = { hit: [0.02, 0.04], miss: [1, 2], out: [4, 8] }
+
+/**
+ * 把用户填的接口地址收拾成「能拼 /chat/completions」的样子：
+ *   api.deepseek.com                     → https://api.deepseek.com
+ *   http://127.0.0.1:11434/v1/           → http://127.0.0.1:11434/v1   （本机服务保留 http）
+ *   https://x.com/v1/chat/completions    → https://x.com/v1            （整条路径贴进来也认）
+ * 返回空串 = 认不出来，调用方一律回退默认地址，绝不拿坏地址去发请求。
+ */
+function normalizeAiBase(v) {
+  let s = String(v == null ? '' : v).trim().replace(/\s+/g, '')
+  if (!s) return ''
+  if (!/^https?:\/\//i.test(s)) {
+    // 别的协议（ftp:// file:// 之类）看着像地址其实调不通，直接认不出来退回默认
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) return ''
+    // 本机跑的（Ollama / LM Studio / vLLM）几乎都是 http，公网按 https
+    const local = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:|\/|$)/i.test(s)
+    s = (local ? 'http://' : 'https://') + s
+  }
+  let u
+  try { u = new URL(s) } catch { return '' }
+  if (!/^https?:$/.test(u.protocol) || !u.hostname) return ''
+  let p = u.pathname.replace(/\/+$/, '').replace(/\/chat\/completions$/i, '')
+  return (u.origin + p).replace(/\/+$/, '')
+}
+
+function aiBase() { return normalizeAiBase(config.aiBaseUrl) || AI_BASE_DEFAULT }
+function aiModelName() { return String(config.aiModel || '').trim().slice(0, 60) || AI_MODEL_DEFAULT }
+/** 只有官方域名才敢按官方价目表算钱；第三方 / 本机一律不估，免得报一个假数字给你 */
+function aiIsOfficial() {
+  try { return new URL(aiBase()).host === 'api.deepseek.com' } catch { return false }
+}
+
+// 上一次没成功的原因。摊在面板上 —— 不然你只会看到「它不说话」，不知道是 Key 错了还是网断了。
+let aiLastErr = null
+function aiNoteErr(msg) { aiLastErr = { msg: String(msg || '').slice(0, 120), at: Date.now() } }
 
 function aiResetIfNewDay() {
   const d = dayKey(new Date())
@@ -842,6 +891,11 @@ function aiCostOf(usage) {
   return Math.max(0, c)
 }
 
+function aiTokensOf(usage) {
+  const hit = Number(usage.prompt_cache_hit_tokens || 0)
+  return Math.max(0, Number(usage.prompt_tokens || 0) + Number(usage.completion_tokens || 0) - hit)
+}
+
 let aiLastAt = 0
 
 /**
@@ -851,7 +905,7 @@ let aiLastAt = 0
  */
 async function aiAsk(payload) {
   if (!config.ai) return { ok: false, error: 'off' }
-  if (!config.apiKey) return { ok: false, error: 'no-key' }
+  if (!config.apiKey) { aiNoteErr('没填 API Key'); return { ok: false, error: 'no-key' } }
   aiResetIfNewDay()
   if ((config.aiCalls || 0) >= (config.aiDailyLimit || 200)) {
     return { ok: false, error: 'limit', calls: config.aiCalls, spent: config.aiSpent }
@@ -859,36 +913,39 @@ async function aiAsk(payload) {
   // 两次之间至少隔 12 秒：防手贱连点把额度刷光
   if (Date.now() - aiLastAt < 12000) return { ok: false, error: 'too-soon' }
 
+  const base = aiBase()
+  const model = aiModelName()
   const ctx = (payload && payload.ctx) || {}
   const scene = (payload && payload.scene) || 'idle'
   const langName = ctx.lang === 'en' ? 'English' : ctx.lang === 'ja' ? 'Japanese' : '简体中文'
 
   const sys = [
     '你是一只住在 Windows 桌面角落的鲸鱼女仆桌宠，名字叫小鲸鱼。',
-    '你在帮主人盯着 DeepSeek 的余额。',
+    '你在帮主人盯着' + (ctx.agentName || 'DeepSeek') + '的' + (ctx.unit === 'credit' ? '积分' : '余额') + '。',
     '说话风格：慵懒、嘴硬心软、有点小脾气但不刻薄，不说敬语，不用颜文字，不解释自己是 AI。',
     '每次只回一句话，不超过 22 个汉字（英文不超过 14 个词），不加引号，不换行。',
     '语言：' + langName + '。'
   ].join('\n')
 
+  const money = (v) => (typeof v === 'number' ? (ctx.unit === 'credit' ? v.toFixed(0) + ' 积分' : '¥' + v.toFixed(2)) : '未知')
   const facts = [
-    '当前余额：' + (typeof ctx.balance === 'number' ? '¥' + ctx.balance.toFixed(2) : '未知'),
-    '今日已用：' + (typeof ctx.todayUsage === 'number' ? '¥' + ctx.todayUsage.toFixed(2) : '未知'),
-    '今日预算：' + (typeof ctx.dailyBudget === 'number' ? '¥' + ctx.dailyBudget.toFixed(2) : '未知'),
+    '当前余额：' + money(ctx.balance),
+    '今日已用：' + money(ctx.todayUsage),
+    '今日预算：' + money(ctx.dailyBudget),
     '时段：' + (ctx.peak ? '高峰价' : '谷价'),
     '心情：' + (ctx.mood || 'calm'),
     '刚刚发生：' + (ctx.event || '没什么特别的事')
   ].join('\n')
 
   try {
-    const res = await fetch('https://api.deepseek.com/chat/completions', {
+    const res = await fetch(base + '/chat/completions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + config.apiKey
       },
       body: JSON.stringify({
-        model: AI_MODEL,
+        model,
         messages: [
           { role: 'system', content: sys },
           { role: 'user', content: facts + '\n\n场景：' + scene + '\n用一句话回应。' }
@@ -901,26 +958,80 @@ async function aiAsk(payload) {
     })
     if (!res.ok) {
       const t = await res.text().catch(() => '')
-      return { ok: false, error: 'HTTP ' + res.status + ' ' + t.slice(0, 80) }
+      const err = 'HTTP ' + res.status + ' ' + t.replace(/\s+/g, ' ').slice(0, 80)
+      aiNoteErr(err)
+      return { ok: false, error: err }
     }
     const body = await res.json()
     const text = body && body.choices && body.choices[0] && body.choices[0].message
       ? String(body.choices[0].message.content || '').trim().replace(/^["'「]|["'」]$/g, '')
       : ''
-    if (!text) return { ok: false, error: 'empty' }
+    if (!text) { aiNoteErr('模型返回空内容'); return { ok: false, error: 'empty' } }
 
-    const cost = aiCostOf(body.usage || {})
+    // 第三方接口不知道价目表 → 不估钱（cost:null），只报 token，界面照实说
+    const official = aiIsOfficial()
+    const cost = official ? aiCostOf(body.usage || {}) : null
+    const tokens = aiTokensOf(body.usage || {})
     config.aiCalls = (config.aiCalls || 0) + 1
-    config.aiSpent = Number(((config.aiSpent || 0) + cost).toFixed(6))
+    if (cost != null) config.aiSpent = Number(((config.aiSpent || 0) + cost).toFixed(6))
     saveConfig()
     aiLastAt = Date.now()
-    return { ok: true, text: text.slice(0, 80), cost, calls: config.aiCalls, spent: config.aiSpent }
+    aiLastErr = null
+    return { ok: true, text: text.slice(0, 80), cost, official, tokens, calls: config.aiCalls, spent: config.aiSpent }
   } catch (err) {
-    return { ok: false, error: String(err && err.message || err).slice(0, 80) }
+    const msg = String(err && err.message || err).slice(0, 80)
+    aiNoteErr(msg)
+    return { ok: false, error: msg }
+  }
+}
+
+/**
+ * 「试一下」：真发一次最小请求（max_tokens 4，十几个 token），当场告诉你通没通、多快、错在哪。
+ * 不计进每天 200 句里、也不累加「它自己花了多少」—— 这是你手动点的诊断，不是它自己浪。
+ * 它仍然是真实调用，所以真的会花掉几分钱（十几个 token，约 ¥0.0000x）。
+ */
+async function aiProbe() {
+  if (!config.apiKey) { aiNoteErr('没填 API Key'); return { ok: false, error: 'no-key' } }
+  const base = aiBase()
+  const model = aiModelName()
+  const t0 = Date.now()
+  try {
+    const res = await fetch(base + '/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 4,
+        temperature: 0,
+        stream: false
+      }),
+      signal: AbortSignal.timeout(12000)
+    })
+    const ms = Date.now() - t0
+    if (!res.ok) {
+      const t = await res.text().catch(() => '')
+      const err = 'HTTP ' + res.status + ' ' + t.replace(/\s+/g, ' ').slice(0, 90)
+      aiNoteErr(err)
+      return { ok: false, error: err, ms, base, model }
+    }
+    const body = await res.json().catch(() => null)
+    aiLastErr = null
+    return {
+      ok: true, ms, base, model,
+      tokens: aiTokensOf((body && body.usage) || {}),
+      text: String(body && body.choices && body.choices[0] && body.choices[0].message
+        ? body.choices[0].message.content || '' : '').trim().slice(0, 40)
+    }
+  } catch (err) {
+    const msg = String(err && err.message || err).slice(0, 90)
+    aiNoteErr(msg)
+    return { ok: false, error: msg, ms: Date.now() - t0, base, model }
   }
 }
 
 ipcMain.handle('ai:say', (_e, payload) => aiAsk(payload))
+ipcMain.handle('ai:test', () => aiProbe())
 ipcMain.handle('ai:state', () => {
   aiResetIfNewDay()
   return {
@@ -928,7 +1039,11 @@ ipcMain.handle('ai:state', () => {
     hasKey: !!config.apiKey,
     calls: config.aiCalls || 0,
     limit: config.aiDailyLimit || 200,
-    spent: config.aiSpent || 0
+    spent: config.aiSpent || 0,
+    model: aiModelName(),
+    base: aiBase(),
+    official: aiIsOfficial(),
+    lastError: aiLastErr
   }
 })
 
@@ -1392,7 +1507,7 @@ function createWindow() {
   if (process.env.PET_SHOT) {
     win.webContents.once('did-finish-load', () => {
       const mode = process.env.PET_SHOT
-      const wantOpen = mode === 'open' || mode === 'detail' || mode === 'skins' || mode === 'agent'
+      const wantOpen = mode === 'open' || mode === 'detail' || mode === 'skins' || mode === 'agent' || mode === 'ai'
       // PET_SHOT=prone|crawl|sleep|supine 可以指定姿势截图，用来核对真帧效果
       const poseShot = ['stand', 'prone', 'crawl', 'sleep', 'supine', 'stretch', 'work'].includes(mode)
       setTimeout(async () => {
@@ -1447,6 +1562,11 @@ function createWindow() {
               await win.webContents.executeJavaScript(`(() => { const b = document.getElementById('btnSkin'); if (b) b.click(); return !!b })()`)
               await new Promise((r) => setTimeout(r, 800))
             }
+            // 智能那一块：展开「填 Key」才看得到模型 / 接口 / 连通三行
+            if (mode === 'ai') {
+              await win.webContents.executeJavaScript(`(() => { const b = document.getElementById('btnAiKey'); if (b) b.click(); return !!b })()`)
+              await new Promise((r) => setTimeout(r, 900))
+            }
           }
           const alpha = await win.webContents.executeJavaScript(`(() => {
             const c = document.getElementById('whale')
@@ -1459,6 +1579,7 @@ function createWindow() {
           const shotName = mode === 'detail' ? 'shot-detail.png'
             : mode === 'skins' ? 'shot-skins.png'
               : mode === 'agent' ? 'shot-agent.png'
+              : mode === 'ai' ? 'shot-ai.png'
               : (poseShot || mode === 'walkleft' || mode === 'lift' || mode === 'roll') ? 'shot-' + mode + '.png'
                 : wantOpen ? 'shot-open.png' : 'shot.png'
           fs.writeFileSync(path.join(__dirname, shotName), image.toPNG())
@@ -1733,6 +1854,12 @@ ipcMain.handle('config:set', (_e, patch) => {
     }
   }
   // 走 updateConfig：存盘 + 刷新托盘 + 通知界面 + 按新尺寸重排窗口
+  if (patch && typeof patch === 'object' && ('aiBaseUrl' in patch || 'aiModel' in patch)) {
+    // 地址一律过一遍收拾：认不出来就退回官方，绝不留一个坏地址在配置里
+    patch = { ...patch }
+    if ('aiBaseUrl' in patch) patch.aiBaseUrl = normalizeAiBase(patch.aiBaseUrl) || AI_BASE_DEFAULT
+    if ('aiModel' in patch) patch.aiModel = String(patch.aiModel || '').trim().slice(0, 60) || AI_MODEL_DEFAULT
+  }
   updateConfig(patch)
   // 换连接目标 / 改手填数值 → 重新取一次数，别让面板挂着上一家的旧数字。
   // 注意：这里不能 await —— 取数要走网络，一旦等它，界面切档会卡住半秒以上。

@@ -1262,6 +1262,138 @@ module.exports = async function runSelfTest(win, ctx) {
       favNow.afterSleep === 'sleep', '改选之后=' + favNow.afterSleep)
     push('改回「自动」→ 配置记成 auto，姿势交还给它自己',
       favNow.backTo === 'auto', 'favAction=' + favNow.backTo)
+
+    // ── 20. 智能：换接口 / 换模型 / 试一下（1.16.0）───────────────
+    // 这一段全是「配置层」的确定性断言，不发外网请求，跑多快都稳。
+    const aiCfg = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      const orig = await window.pet.getConfig()
+      const out = {}
+      try {
+        const st0 = await window.pet.aiState()
+        out.def = { base: st0.base, model: st0.model, official: st0.official }
+
+        // 不带协议：公网按 https 补
+        await window.pet.setConfig({ aiBaseUrl: 'api.example.com/v1/' })
+        out.bare = (await window.pet.getConfig()).aiBaseUrl
+
+        // 本机服务：自动用 http（Ollama 默认就是这么填的）
+        await window.pet.setConfig({ aiBaseUrl: '127.0.0.1:11434/v1' })
+        out.local = (await window.pet.getConfig()).aiBaseUrl
+
+        // 整条路径贴进来也认（有人直接把 docs 里的 url 复制过来）
+        await window.pet.setConfig({ aiBaseUrl: 'https://api.example.com/v1/chat/completions' })
+        out.path = (await window.pet.getConfig()).aiBaseUrl
+
+        // 认不出来的协议 → 退回官方，绝不把坏地址留在配置里
+        await window.pet.setConfig({ aiBaseUrl: 'ftp://nope' })
+        out.bad = (await window.pet.getConfig()).aiBaseUrl
+
+        // 换成第三方 → 不再按官方价目表估钱
+        await window.pet.setConfig({ aiBaseUrl: 'https://api.example.com/v1', aiModel: 'qwen-plus' })
+        const st1 = await window.pet.aiState()
+        out.third = { official: st1.official, model: st1.model, base: st1.base }
+
+        // 清空 → 回到官方默认
+        await window.pet.setConfig({ aiBaseUrl: '', aiModel: '' })
+        const back = await window.pet.getConfig()
+        out.reset = { base: back.aiBaseUrl, model: back.aiModel }
+      } finally {
+        await window.pet.setConfig({ aiBaseUrl: orig.aiBaseUrl, aiModel: orig.aiModel })
+        await w(150)
+      }
+      return out
+    })()`)
+    push('默认接官方接口（deepseek-chat · api.deepseek.com）',
+      aiCfg.def.base === 'https://api.deepseek.com' && aiCfg.def.model === 'deepseek-chat' && aiCfg.def.official === true,
+      aiCfg.def.base + ' / ' + aiCfg.def.model + ' official=' + aiCfg.def.official)
+    push('地址不带协议自动补 https，末尾斜杠与整条路径都会被收拾',
+      aiCfg.bare === 'https://api.example.com/v1' && aiCfg.path === 'https://api.example.com/v1',
+      'bare=' + aiCfg.bare + '  path=' + aiCfg.path)
+    push('本机地址自动用 http（Ollama 那种填法）',
+      aiCfg.local === 'http://127.0.0.1:11434/v1', '填 127.0.0.1:11434/v1 → ' + aiCfg.local)
+    push('认不出来的协议退回官方，不把坏地址留在配置里',
+      aiCfg.bad === 'https://api.deepseek.com', '填 ftp://nope → ' + aiCfg.bad)
+    push('换第三方接口就不按官方价估钱（official=false），模型名也跟着换',
+      aiCfg.third.official === false && aiCfg.third.model === 'qwen-plus',
+      'official=' + aiCfg.third.official + ' model=' + aiCfg.third.model)
+    push('清空接口和模型 → 回到官方默认',
+      aiCfg.reset.base === 'https://api.deepseek.com' && aiCfg.reset.model === 'deepseek-chat',
+      aiCfg.reset.base + ' / ' + aiCfg.reset.model)
+
+    // 「试一下」：先用「没 Key」的确定路径，再真打一个死端口，看错误有没有摊到面板上
+    const aiProbe = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      const until = async (fn, ms) => { const d = Date.now() + (ms || 8000); while (Date.now() < d) { if (fn()) return true; await w(120) } return false }
+      const orig = await window.pet.getConfig()
+      const out = {}
+      try {
+        // ① 没 Key：直接回 no-key，一个字节都不往外发
+        await window.pet.setConfig({ apiKey: '', aiBaseUrl: 'http://127.0.0.1:9/v1', aiModel: 'selftest' })
+        await w(200)
+        const noKey = await window.pet.aiTest()
+        out.noKey = { ok: noKey.ok, error: noKey.error }
+
+        // ② 有 Key 但打不通：真发一次请求（打到 9 号 discard 端口，必然拒连）
+        await window.pet.setConfig({ apiKey: 'sk-selftest-not-a-real-key' })
+        await w(200)
+        if (document.getElementById('aiBox').classList.contains('hidden')) document.getElementById('btnAiKey').click()
+        await w(350)
+        const ui0 = window.__petAi()
+        out.rows = { modelRow: ui0.modelRow, baseRow: ui0.baseRow, testRow: ui0.testRow }
+        document.getElementById('aiTest').click()
+        // 等结果落到那一行（连不上是毫秒级，留 9 秒纯属保底）
+        await until(() => window.__petAi().testOut && window.__petAi().testOut !== '试…', 9000)
+        const ui1 = window.__petAi()
+        out.probeOut = ui1.testOut
+        out.hint = ui1.hint
+        const st = await window.pet.aiState()
+        out.lastErr = st.lastError && st.lastError.msg
+      } finally {
+        await window.pet.setConfig({
+          apiKey: orig.apiKey || '',
+          aiBaseUrl: orig.aiBaseUrl,
+          aiModel: orig.aiModel
+        })
+        if (!document.getElementById('aiBox').classList.contains('hidden')) document.getElementById('btnAiKey').click()
+        window.__petAi()                        // 让面板收一下
+        await w(200)
+      }
+      return out
+    })()`)
+    push('没填 Key 时「试一下」直接回 no-key（不往外发请求）',
+      aiProbe.noKey.ok === false && aiProbe.noKey.error === 'no-key',
+      'ok=' + aiProbe.noKey.ok + ' error=' + aiProbe.noKey.error)
+    push('展开后能填模型 / 接口，并有「试一下」这一行',
+      aiProbe.rows.modelRow === true && aiProbe.rows.baseRow === true && aiProbe.rows.testRow === true,
+      '模型行=' + aiProbe.rows.modelRow + ' 接口行=' + aiProbe.rows.baseRow + ' 连通行=' + aiProbe.rows.testRow)
+    push('「试一下」打不通时当场显示「没通」并把原因写下来',
+      /^没通：/.test(String(aiProbe.probeOut || '')) && !!aiProbe.lastErr,
+      '面板显示「' + aiProbe.probeOut + '」 记下原因「' + String(aiProbe.lastErr || '').slice(0, 40) + '」')
+    push('失败原因会摊在说明里（不用去翻日志才知道 Key 错了）',
+      /上次没成功/.test(String(aiProbe.hint || '')),
+      '说明＝' + String(aiProbe.hint || '').slice(-52))
+    await wait(1100)      // 面板刚开关过，等窗口尺寸收敛
+
+    // ── 21. 一起第 N 天（按自然日算，不按 24 小时切）───────────
+    const daysT = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      const orig = await window.pet.getConfig()
+      const out = {}
+      try {
+        out.today = window.__petDays()
+        await window.pet.setConfig({ metAt: Date.now() - 86400000 * 4 })   // 四天前 → 第 5 天
+        await w(350)
+        out.past = window.__petDays()
+      } finally {
+        await window.pet.setConfig({ metAt: orig.metAt })
+        await w(250)
+      }
+      return out
+    })()`)
+    push('一起第 N 天：当天算第 1 天，四天前算第 5 天',
+      daysT.today.days === 1 && daysT.past.days === 5 && daysT.past.tag === '第 5 天',
+      '今天=' + daysT.today.days + ' 天 四天前=' + daysT.past.days + ' 天（标签「' + daysT.past.tag + '」）')
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
   } finally {

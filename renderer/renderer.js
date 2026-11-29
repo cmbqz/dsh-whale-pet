@@ -68,6 +68,13 @@ const aiBox = document.getElementById('aiBox')
 const aiBadge = document.getElementById('aiBadge')
 const aiHint = document.getElementById('aiHint')
 const btnAi = document.getElementById('btnAi')
+const aiModelRow = document.getElementById('aiModelRow')
+const aiModelInput = document.getElementById('aiModelInput')
+const aiBaseRow = document.getElementById('aiBaseRow')
+const aiBaseInput = document.getElementById('aiBaseInput')
+const aiTestRow = document.getElementById('aiTestRow')
+const aiTestOut = document.getElementById('aiTestOut')
+const dayTag = document.getElementById('dayTag')
 const lvTag = document.getElementById('lvTag')
 const peakNote = document.getElementById('peakNote')
 const lblBalance = document.getElementById('lblBalance')
@@ -877,6 +884,8 @@ async function say(kind) {
           peak: !!(lastSnapshot && lastSnapshot.peak),
           mood: curMood,
           lang: curLang,
+          unit: lastSnapshot && lastSnapshot.unit,
+          agentName: ((cfg.profiles || []).find((p) => p.id === cfg.activeProfile) || {}).name,
           event: kind
         }
       })
@@ -902,7 +911,11 @@ function refreshTip() {
   const el = document.getElementById('tip')
   if (!el) return
   if (!cfg.ai) { el.textContent = ''; return }
-  el.textContent = '台词由模型生成 · 今天 ' + aiCalls + ' 句 · 它自己花了 ¥' + aiSpent.toFixed(4)
+  // 第三方 / 本机接口没有官方价目表 —— 那就只说句数，不编一个「花了 ¥0.0000」出来
+  const official = !aiStateCache || aiStateCache.official !== false
+  el.textContent = official
+    ? '台词由模型生成 · 今天 ' + aiCalls + ' 句 · 它自己花了 ¥' + aiSpent.toFixed(4)
+    : '台词由模型生成 · 今天 ' + aiCalls + ' 句 · 自定接口（不按官方价估钱）'
   el.classList.remove('hidden')
 }
 
@@ -1305,6 +1318,30 @@ function refreshLevelTag() {
   if (!lvTag) return
   lvTag.textContent = mood.pats > 0 ? 'Lv.' + petLevel() : ''
   lvTag.title = '摸过 ' + (mood.pats || 0) + ' 下 · 每 ' + PAT_PER_LEVEL + ' 下升一级（最高 ' + MAX_LEVEL + '）'
+  refreshDayTag()
+}
+
+/**
+ * 「一起第 N 天」：从第一次运行那天算起，按自然日，当天就是第 1 天。
+ * 用两个「当天零点」相减，不按 24 小时切 —— 昨天 23 点认识、今天 1 点打开，
+ * 那也该算第 2 天，而不是「才过两小时」。
+ */
+function daysTogether() {
+  const t = Number(cfg.metAt) || 0
+  if (!t || !isFinite(t)) return 0
+  const a = new Date(t); a.setHours(0, 0, 0, 0)
+  const b = new Date(); b.setHours(0, 0, 0, 0)
+  const n = Math.round((b.getTime() - a.getTime()) / 86400000) + 1
+  return Math.max(1, n)
+}
+
+function refreshDayTag() {
+  if (!dayTag) return
+  const n = daysTogether()
+  dayTag.textContent = n > 1 ? '第 ' + n + ' 天' : ''
+  dayTag.title = n > 1
+    ? '从 ' + new Date(Number(cfg.metAt)).toLocaleDateString('zh-CN') + ' 开始，一起第 ' + n + ' 天'
+    : '今天第一次见面'
 }
 
 /** 摸到一下头：计数，顺便看有没有升级 */
@@ -2655,6 +2692,13 @@ apiKeyInput.addEventListener('keydown', (e) => {
 // 以前这一行只在「没登录 DSH」时才出现，结果想开模型的人根本找不到；
 // 现在常驻一行，点「填 Key」才展开输入框，不展开时只占一行高度。
 let keyForce = false
+// 主进程那边「最后一次为什么没成功」的缓存。摊在面板上，
+// 不然你只会看到「它不说话」，不知道是 Key 错了、还是接口地址写错了。
+let aiStateCache = null
+
+function isOfficialBase(base) {
+  try { return new URL(base).host === 'api.deepseek.com' } catch { return false }
+}
 
 function refreshAiUi() {
   if (!aiBadge) return
@@ -2663,19 +2707,40 @@ function refreshAiUi() {
   aiBadge.classList.toggle('on', on)
   btnAi.textContent = on ? '停掉' : '让它说话'
   btnAi.classList.toggle('solid', on)
+  if (aiModelInput && !aiModelInput.value) aiModelInput.value = cfg.aiModel || ''
+  if (aiBaseInput && !aiBaseInput.value) aiBaseInput.value = cfg.aiBaseUrl || ''
   if (aiHint) {
-    aiHint.textContent = cfg.apiKey
-      ? 'Key 已存。开了「让它说话」以后，台词由模型按余额 / 时段 / 心情现编；每天上限 '
-        + (cfg.aiDailyLimit || 200) + ' 句，面板底下会摊出它自己花了多少。'
-      : '还没填 Key。填了之后可以开「让它说话」，也能直连查余额（不必登录 DSH）。'
+    let t
+    if (cfg.apiKey) {
+      const model = cfg.aiModel || 'deepseek-chat'
+      const base = cfg.aiBaseUrl || 'https://api.deepseek.com'
+      t = 'Key 已存 · ' + model + ' · ' + (isOfficialBase(base) ? '官方接口' : '自定接口（不按官方价估钱）')
+        + '。开了以后台词按余额 / 时段 / 心情现编，每天上限 ' + (cfg.aiDailyLimit || 200)
+        + ' 句。点「试一下」当场验证通不通。'
+    } else {
+      t = '还没填 Key。填了之后可以开「让它说话」，也能直连查余额（不必登录 DSH）。'
+    }
+    if (cfg.apiKey && aiStateCache && aiStateCache.lastError) {
+      t += ' 上次没成功：' + String(aiStateCache.lastError.msg || '').slice(0, 60)
+    }
+    aiHint.textContent = t
   }
+}
+
+async function pullAiState() {
+  try { aiStateCache = await window.pet.aiState() } catch { /* 读不到就当没有 */ }
+  refreshAiUi()
 }
 
 function openAiBox() {
   keyForce = true
   aiBox.classList.remove('hidden')
   keyRow.classList.remove('hidden')
+  if (aiModelRow) aiModelRow.classList.remove('hidden')
+  if (aiBaseRow) aiBaseRow.classList.remove('hidden')
+  if (aiTestRow) aiTestRow.classList.remove('hidden')
   refreshAiUi()
+  pullAiState()
   relayout()
   try { apiKeyInput.focus() } catch { /* 忽略 */ }
 }
@@ -2685,6 +2750,7 @@ document.getElementById('btnAiKey').addEventListener('click', () => {
   if (!aiBox.classList.contains('hidden') && keyForce) {
     keyForce = false
     aiBox.classList.add('hidden')
+    if (aiTestOut) { aiTestOut.textContent = ''; aiTestOut.className = 'sub' }
     relayout()
     return
   }
@@ -2692,15 +2758,71 @@ document.getElementById('btnAiKey').addEventListener('click', () => {
   sound.click()
 })
 
+/** 模型名 / 接口地址：存完当场生效，下一句话就走新地方 */
+async function saveAiField(patch, okText) {
+  try {
+    cfg = await window.pet.setConfig(patch)
+    refreshAiUi()
+    relayout()
+    sound.click()
+    showSpeech(okText)
+  } catch { showSpeech('没存上，再试一次') }
+}
+
+const aiModelOk = document.getElementById('aiModelOk')
+if (aiModelOk) aiModelOk.addEventListener('click', () => saveAiField({ aiModel: aiModelInput.value }, '换了个脑子'))
+const aiBaseOk = document.getElementById('aiBaseOk')
+if (aiBaseOk) aiBaseOk.addEventListener('click', () => saveAiField({ aiBaseUrl: aiBaseInput.value }, '记住这个接口了'))
+;[aiModelInput, aiBaseInput].forEach((inp) => {
+  if (!inp) return
+  inp.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return
+    e.preventDefault()
+    const isModel = inp === aiModelInput
+    saveAiField(isModel ? { aiModel: inp.value } : { aiBaseUrl: inp.value }, isModel ? '换了个脑子' : '记住这个接口了')
+  })
+})
+
+// 「试一下」：真发一次最小请求（十几个 token），当场把结果写在这行右边
+const btnAiTest = document.getElementById('aiTest')
+if (btnAiTest) btnAiTest.addEventListener('click', async () => {
+  if (!aiTestOut) return
+  if (!cfg.apiKey) {
+    aiTestOut.textContent = '先填 Key'
+    aiTestOut.className = 'sub bad'
+    showSpeech('还没填 Key，试不了')
+    return
+  }
+  aiTestOut.textContent = '试…'
+  aiTestOut.className = 'sub'
+  btnAiTest.disabled = true
+  let r
+  try { r = await window.pet.aiTest() } catch (e) { r = { ok: false, error: String(e && e.message || e) } }
+  btnAiTest.disabled = false
+  if (r && r.ok) {
+    aiTestOut.textContent = '通 · ' + (r.ms / 1000).toFixed(1) + ' 秒 · ' + (r.tokens || 0) + ' token'
+    aiTestOut.className = 'sub good'
+    showSpeech('通了，我能说话了')
+  } else {
+    const msg = String((r && r.error) || '未知原因')
+    aiTestOut.textContent = '没通：' + msg.slice(0, 34)
+    aiTestOut.className = 'sub bad'
+    showSpeech(msg === 'no-key' ? '没有 Key，试不了' : '没通，你看看 Key 或接口地址')
+  }
+  pullAiState()
+  relayout()
+})
+
 btnAi.addEventListener('click', async () => {
   if (!cfg.ai && !cfg.apiKey) {
     openAiBox()
-    aiHint.textContent = '要先填一个 DeepSeek API Key 才能开（每句台词是一次调用，会花钱）。'
+    aiHint.textContent = '要先填一个 API Key 才能开（每句台词是一次调用，会花钱）。'
     return
   }
   try {
     cfg = await window.pet.setConfig({ ai: !cfg.ai })
     refreshAiUi()
+    pullAiState()
     relayout()
     sound.click()
     showSpeech(cfg.ai ? '好，我开始自己组织语言' : '成，我闭嘴，回到本地台词')
@@ -3520,6 +3642,7 @@ async function boot() {
 
   // 拿了昨天/今天已经用掉多少 AI 额度（关着就是 0）
   window.pet.aiState().then((s) => {
+    aiStateCache = s
     aiSpent = s.spent || 0
     aiCalls = s.calls || 0
     refreshTip()
@@ -3670,8 +3793,16 @@ window.__petAi = () => ({
   badge: aiBadge ? aiBadge.textContent : '',
   box: aiBox ? !aiBox.classList.contains('hidden') : false,
   keyRow: keyRow ? !keyRow.classList.contains('hidden') : false,
+  modelRow: aiModelRow ? !aiModelRow.classList.contains('hidden') : false,
+  baseRow: aiBaseRow ? !aiBaseRow.classList.contains('hidden') : false,
+  testRow: aiTestRow ? !aiTestRow.classList.contains('hidden') : false,
+  model: cfg.aiModel || '',
+  base: cfg.aiBaseUrl || '',
+  testOut: aiTestOut ? aiTestOut.textContent : '',
   hint: aiHint ? aiHint.textContent : ''
 })
+// 自检用：「一起第 N 天」怎么算的（不靠看界面猜）
+window.__petDays = () => ({ metAt: Number(cfg.metAt) || 0, days: daysTogether(), tag: dayTag ? dayTag.textContent : '' })
 // 自检用：把报时窗口直接关掉，验「平时它是收着的」
 window.__petBarHide = () => { barShowUntil = 0; paintWorkBar(true); return window.__petWork() }
 // 自检用：直接把「光标在哪」钉死，验证左右转头方向对不对（不用真的动你的鼠标）
@@ -3868,6 +3999,7 @@ window.pet.onConfig((next) => {
     scheduleNext()                             // 交回给它自己，立刻按新规则排下一轮
   }
   refreshAiUi()                              // 托盘里改了「让它说话」，面板上的徽标要跟上
+  refreshDayTag()                            // 第一次运行的日期变了（换机器/导入配置），天数要跟着重算
   if (langChanged) applyLang()              // 台词语言换了，下一句就用新语言
   if (agentsChanged) syncAgentUI()          // 托盘/另一处改了 Agent 列表也要跟上
   applyScale(next.scale)

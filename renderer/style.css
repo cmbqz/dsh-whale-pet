@@ -1198,6 +1198,16 @@ html, body {
 }
 .lv-tag:empty { display: none; }
 
+/* 「一起第 N 天」：跟等级并排，颜色压淡一点，主次分明 */
+.lv-tag.day {
+  background: linear-gradient(180deg, #9fb6d6, #7d94b4);
+  opacity: 0.8;
+}
+
+/* 「试一下」的结果：通了绿、没通红，别让人去猜 */
+#aiTestOut.good { color: #3f8f6b; }
+#aiTestOut.bad { color: #c05a5a; max-width: 55%; white-space: normal; text-align: right; line-height: 1.25; }
+
 /* 峰时溢价：明细里那行小字 */
 .peak-note {
   margin-top: 12px;

@@ -52,6 +52,23 @@
           <input id="apiKeyInput" class="sel" type="password" placeholder="sk-… 填了才能读余额" autocomplete="off" />
           <button id="apiKeyOk" class="mini solid">存</button>
         </div>
+        <!-- 模型和接口都能换：任何 OpenAI 兼容的 /chat/completions 都认，
+             本机 Ollama（http://127.0.0.1:11434/v1）、硅基流动之类填上就能用 -->
+        <div id="aiModelRow" class="row hidden">
+          <span class="label w">模型</span>
+          <input id="aiModelInput" class="sel" type="text" placeholder="deepseek-chat" autocomplete="off" spellcheck="false" />
+          <button id="aiModelOk" class="mini solid">存</button>
+        </div>
+        <div id="aiBaseRow" class="row hidden">
+          <span class="label w">接口</span>
+          <input id="aiBaseInput" class="sel" type="text" placeholder="https://api.deepseek.com" autocomplete="off" spellcheck="false" />
+          <button id="aiBaseOk" class="mini solid">存</button>
+        </div>
+        <div id="aiTestRow" class="row hidden">
+          <span class="label w">连通</span>
+          <button id="aiTest" class="mini">试一下</button>
+          <span id="aiTestOut" class="sub"></span>
+        </div>
         <div id="aiHint" class="hint"></div>
       </div>
 
@@ -89,7 +106,7 @@
 
       <!-- 角色大小：无级拖动，拖到哪立刻多大 -->
       <div class="sect">
-        <div class="sect-title">角色<span id="lvTag" class="lv-tag" title="摸头攒的亲密度"></span></div>
+        <div class="sect-title">角色<span id="lvTag" class="lv-tag" title="摸头攒的亲密度"></span><span id="dayTag" class="lv-tag day" title="我们一起多久了"></span></div>
         <div class="row size-row">
           <span class="label w">大小</span>
           <button id="sizeMinus" class="stepbtn" title="小一点">－</button>

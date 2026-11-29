@@ -67,5 +67,7 @@ contextBridge.exposeInMainWorld('pet', {
 
   // 让它说话（会花钱，默认关）：一次调用一句话
   aiSay: (payload) => ipcRenderer.invoke('ai:say', payload),
-  aiState: () => ipcRenderer.invoke('ai:state')
+  aiState: () => ipcRenderer.invoke('ai:state'),
+  // 「试一下」：真发一次最小请求，当场告诉你通没通、多快、错在哪
+  aiTest: () => ipcRenderer.invoke('ai:test')
 })
