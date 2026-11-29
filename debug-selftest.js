@@ -20,6 +20,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 
 module.exports = async function runSelfTest(win, ctx) {
   const results = []
+  // 用户原来把桌宠放在哪。自检一路上会挪窗口（撞边、显示器重排、崩溃重建），
+  // 而主进程「窗口一动就存锚点」—— 退出前必须写回去，否则下次打开桌宠搬家了。
+  let origAnchor = null
   const push = (name, ok, detail) => results.push({ 项目: name, 结果: ok ? 'PASS' : 'FAIL', 实测: String(detail) })
   const exec = (code) => win.webContents.executeJavaScript(code)
 
@@ -93,8 +96,13 @@ module.exports = async function runSelfTest(win, ctx) {
     // 「谷时不上班」「常用动作优先级」这些老断言会被真实键鼠搅成时红时绿。
     // 第 25 组要测它时才用 __petSysIdle 显式注入。
     await exec(`window.__petIdleLock && window.__petIdleLock(true)`)
+    // 撞边探头也先关掉：它会改当前姿势，别的用例一直在跟「撞边」打交道
+    // （走到屏幕头、踱到边、读动画名），随机插一次探头就成了时红时绿。
+    // 第 27 组要测它时才打开。
+    await exec(`window.__petPeekChance && window.__petPeekChance(0)`)
 
     const cfg0 = await exec(`window.pet.getConfig()`)
+    if (cfg0 && typeof cfg0.ax === 'number') origAnchor = { ax: cfg0.ax, ay: cfg0.ay }
     const scale = (typeof cfg0.scale === 'number' && cfg0.scale >= 0.6) ? cfg0.scale : 1
     const expCollapsedW = Math.round(262 * scale)
     const expCollapsedH = Math.round(340 * scale)
@@ -703,10 +711,7 @@ module.exports = async function runSelfTest(win, ctx) {
     // 收起要走渲染层那条真实路径：只通知主进程的话气泡还亮着，走动会被它拦住
     await exec(`window.__petClose()`)
     await wait(400)
-    // 这一组只测「走动 ↔ 停住」的帧切换，不掺撞边探头（那条在第 27 组单独测）。
-    // 不钉成 0 的话，窗口刚好贴在边上时会随机进 peek，clip 就成了侧身帧 ——
-    // 不是坏了，是测的对象不一样了。
-    await exec(`window.__petPeekChance(0)`)
+    // 这一组只测「走动 ↔ 停住」的帧切换，不掺撞边探头（那条在第 27 组单独测）
     await exec(`window.__petSetState('crawl')`)
     await wait(450)
     const walkSkin = await exec(`(() => {
@@ -727,7 +732,6 @@ module.exports = async function runSelfTest(win, ctx) {
       return { clip: s.clip, state: window.__petState().state }
     })()`)
     push('停住时换回原地爬的帧', stoppedSkin.clip === 'crawl', 'clip=' + stoppedSkin.clip)
-    await exec(`window.__petPeekChance(0.55)`)
     await exec(`window.__petSetState('stand')`)
     await wait(600)
 
@@ -1722,19 +1726,43 @@ module.exports = async function runSelfTest(win, ctx) {
 
     // 真实撞边：把窗口挪到左边界，让它往左走 —— 主进程必须把「贴着哪一边」报上来
     const boundsBeforeEdge = win.getBounds()
+    const cfgBeforeEdge = await exec(`window.pet.getConfig()`)
     const { screen: eScreen } = require('electron')
     const workArea = eScreen.getPrimaryDisplay().workArea
     try {
-      win.setPosition(workArea.x - Math.round(boundsBeforeEdge.width * 0.30) + 2, boundsBeforeEdge.y)
-      await wait(300)
-      await exec(`window.pet.walk(-1, 500)`)
-      await wait(1000)
+      // 用配置锚点把它摆到最左边，而不是 win.setPosition ——
+      // 渲染层每 1.2 秒会拿「窗口位置」和「配置锚点」对账，
+      // 直接 setPosition 会被当成错位、又被摆回原处（撞边就永远撞不到）。
+      await exec(`window.pet.setConfig({ ax: ${workArea.x + boundsBeforeEdge.width}, ay: ${boundsBeforeEdge.y + boundsBeforeEdge.height} })`)
+      await wait(700)
+      await exec(`window.__petPeekChance(1)`)
+      // 先让它进 crawl（这样撞边后才会走「扶一下」那条分支），
+      // 但 crawl 会自己挑方向走一趟 —— 手动那趟会被「已经在走」直接挡掉，
+      // 所以先停掉它自己的，再明确让它往左。
+      await exec(`window.__petSetState('crawl')`)
+      await wait(250)
+      await exec(`window.pet.walkStop()`)
+      await wait(200)
+      await exec(`window.pet.walk(-1, 1800)`)
+      await wait(2400)
       const edgeInfo = await exec(`window.__petPeek().lastWalkEnd`)
+      const peekClipAfterEdge = await exec(`window.__petPeek()`)
       push('撞到屏幕边时它知道是哪一边（不是靠猜，猜错就成了背对边缘）',
         !!(edgeInfo && edgeInfo.edge === true && edgeInfo.side === 'left'),
         'walk-end = ' + JSON.stringify(edgeInfo))
+      // 撞边 → 真的扶着站住（不是继续原地踏步）
+      push('撞到边会停下来扶着往外看（换成贴左边那组侧身帧）',
+        edgeInfo && edgeInfo.side === 'left' &&
+        peekClipAfterEdge.state === 'peek' && peekClipAfterEdge.clip === 'walk_l',
+        'state=' + peekClipAfterEdge.state + ' clip=' + peekClipAfterEdge.clip)
     } finally {
+      await exec(`window.__petPeekChance(0)`).catch(() => {})
+      // 走动会顺手把「上次停在哪」存盘，所以光把窗口挪回去不够 ——
+      // 锚点也得写回原值，否则用户下次启动桌宠会发现自己被搬到屏幕左边去了
       win.setPosition(boundsBeforeEdge.x, boundsBeforeEdge.y)
+      if (cfgBeforeEdge && typeof cfgBeforeEdge.ax === 'number') {
+        await exec(`window.pet.setConfig({ ax: ${cfgBeforeEdge.ax}, ay: ${cfgBeforeEdge.ay} })`).catch(() => {})
+      }
       await wait(250)
     }
 
@@ -1848,6 +1876,14 @@ module.exports = async function runSelfTest(win, ctx) {
         + ' 重建次数=' + rebuildInfoBefore.rebuilds + '→' + rebuildInfoAfter.rebuilds)
   } catch (err) {
     push('渲染进程崩了会自己爬起来（不用手动重启）', false, '测试本身出错：' + String(err && err.message || err))
+  }
+
+  // 把桌宠放回用户原来的位置（见 origAnchor 的注释）
+  if (origAnchor) {
+    try {
+      await exec(`window.pet.setConfig({ ax: ${origAnchor.ax}, ay: ${origAnchor.ay} })`)
+      await wait(220)
+    } catch { /* 恢复不了就保持现状，不因为位置把自检判红 */ }
   }
 
   const total = results.length
