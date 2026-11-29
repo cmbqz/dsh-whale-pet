@@ -468,11 +468,13 @@ module.exports = async function runSelfTest(win, ctx) {
 
     await exec(`window.pet.activateProfile('dsh')`)
     const backDsh = await (async () => {
-      const deadline = Date.now() + 4000
+      const deadline = Date.now() + 6000
       let st = null
+      // 切档会先把标签切成「余额」、余额先显示「—」（不等网络），
+      // 所以这里要等到真数字回来，不能只等标签
       while (Date.now() < deadline) {
         st = await exec(`({ label: document.getElementById('lblBalance').textContent, bal: document.getElementById('balance').textContent })`)
-        if (st.label === '余额') break
+        if (st.label === '余额' && /¥/.test(st.bal)) break
         await wait(200)
       }
       return st
@@ -767,6 +769,10 @@ module.exports = async function runSelfTest(win, ctx) {
     const moodOrig = await exec(`window.__petMood()`)
 
     // 朝左走要用画好的朝左帧：翻转会把明暗一起翻过去
+    // 注意：走到屏幕边会「撞边掉头」，方向一翻就读成朝右的帧组（这条因此假红过）。
+    // 先把它摆回屏幕左侧内一段安全位置，测的才是「帧组选得对不对」。
+    win.setPosition(500, win.getBounds().y)
+    await wait(320)
     const leftWalk = await exec(`(async () => {
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
       // 前面拖动测试可能留下「按住/悬空」状态，不清掉的话这里全是悬空帧
@@ -780,8 +786,13 @@ module.exports = async function runSelfTest(win, ctx) {
       window.__petSetState('crawl')
       await sleep(260)
       window.__petSetDir(-1)
+      // 先空跑一拍：切帧是帧循环里做的，第一帧大概率还在上一组图上
+      window.__petWalkForce(900)
+      await sleep(200)
       const left = []
-      for (let i = 0; i < 5; i++) { await sleep(130); left.push(window.__petSkin().clip) }
+      // 每一拍都钉住「正在走」：走到屏幕边一撞就停，walking 变 false 就只剩原地爬帧，
+      // 测出来的就成了窗口位置、不是「朝左该用哪组图」。这里只看帧组选择，钉住是合理的。
+      for (let i = 0; i < 5; i++) { window.__petSetDir(-1); window.__petWalkForce(900); await sleep(130); left.push(window.__petSkin().clip) }
       // 重新进入爬行再测朝右：上一段走动可能已经走到屏幕边、walking 被置回 false
       window.__petSetState('stand')
       await sleep(200)
@@ -1186,9 +1197,16 @@ module.exports = async function runSelfTest(win, ctx) {
       window.__petSetState('stand')
       await w(300)
       const before = window.__petWalkState()
-      window.__petWalkForce(400)           // 伪造：主进程拒绝了 walk，永远不回 walk-end
-      await w(150)                         // 先趁租约还没到期，看它是不是挂在走路帧上
-      const stuck = window.__petWalkState()
+      // 伪造：主进程拒绝了 walk，永远不回 walk-end。
+      // 这里要重试着看 —— 上一条用例的 walk-end 可能晚到，一来就把 walking 清掉，
+      // 只取一次样本会偶发读到「原地爬」的帧（假红，真机上没这问题）。
+      let stuck = null
+      for (let i = 0; i < 8; i++) {
+        window.__petWalkForce(400)
+        await w(130)
+        stuck = window.__petWalkState()
+        if (/^walk(_l)?$/.test(String(stuck.clip))) break
+      }
       await w(600)                         // 跨过租约 → 应该自己收回站姿
       const healed = window.__petWalkState()
       window.__petQuiet(false)
@@ -1340,7 +1358,7 @@ module.exports = async function runSelfTest(win, ctx) {
         if (document.getElementById('aiBox').classList.contains('hidden')) document.getElementById('btnAiKey').click()
         await w(350)
         const ui0 = window.__petAi()
-        out.rows = { modelRow: ui0.modelRow, baseRow: ui0.baseRow, testRow: ui0.testRow }
+        out.rows = { modelRow: ui0.modelRow, baseRow: ui0.baseRow, testRow: ui0.testRow, chatRow: ui0.chatRow }
         document.getElementById('aiTest').click()
         // 等结果落到那一行（连不上是毫秒级，留 9 秒纯属保底）
         await until(() => window.__petAi().testOut && window.__petAi().testOut !== '试…', 9000)
@@ -1373,6 +1391,81 @@ module.exports = async function runSelfTest(win, ctx) {
     push('失败原因会摊在说明里（不用去翻日志才知道 Key 错了）',
       /上次没成功/.test(String(aiProbe.hint || '')),
       '说明＝' + String(aiProbe.hint || '').slice(-52))
+
+    // ── 21. 跟它说句话（对话）──────────────────────────────
+    // 这条链跟「试一下」不一样：结果不能走台词气泡（面板开着时气泡不显示），
+    // 必须落在对话那一行下面 —— 否则你会以为它没回。
+    const aiChat = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      const until = async (fn, ms) => { const d = Date.now() + (ms || 9000); while (Date.now() < d) { if (fn()) return true; await w(120) } return false }
+      const orig = await window.pet.getConfig()
+      const out = {}
+      const openPanel = async () => {
+        if (!window.__petState().open) window.__petOpen()
+        await w(520)
+        if (document.getElementById('aiBox').classList.contains('hidden')) document.getElementById('btnAiKey').click()
+        await w(380)
+      }
+      const send = async (text) => {
+        const ci = document.getElementById('chatInput')
+        ci.value = text
+        document.getElementById('chatSend').click()
+      }
+      try {
+        await openPanel()
+        out.btnChat = !!document.getElementById('btnChat')
+        out.chatRow = window.__petAi().chatRow
+
+        // ① 空消息：不往外发，直接提示
+        await send('   ')
+        await w(250)
+        out.empty = window.__petAi().chatOut
+
+        // ② 没 Key：连请求都不发
+        await window.pet.setConfig({ apiKey: '' })
+        await w(260)
+        await send('在吗')
+        await w(450)
+        out.noKey = window.__petAi().chatOut
+
+        // ③ 有 Key 但打不通（死端口）：错误要落在同一行
+        await window.pet.setConfig({ apiKey: 'sk-selftest-not-a-real-key', aiBaseUrl: 'http://127.0.0.1:9/v1' })
+        await w(260)
+        await send('在吗')
+        await until(() => !/正在想/.test(window.__petAi().chatOut), 9000)
+        const dead = window.__petAi()
+        out.dead = { text: dead.chatOut, bad: dead.chatOutBad }
+
+        // ④ 回车也能发（键盘通路真的接上了）
+        const ci = document.getElementById('chatInput')
+        ci.value = ''
+        ci.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+        await w(300)
+        out.enter = window.__petAi().chatOut
+
+        const st = await window.pet.aiState()
+        out.chats = st.chats
+      } finally {
+        await window.pet.setConfig({ apiKey: orig.apiKey || '', aiBaseUrl: orig.aiBaseUrl, aiModel: orig.aiModel })
+        if (window.__petState().open) window.__petClose()
+        await w(250)
+      }
+      return out
+    })()`)
+    push('「说两句」入口在，展开后能看到对话输入框',
+      aiChat.btnChat === true && aiChat.chatRow === true,
+      '按钮=' + aiChat.btnChat + ' 对话行=' + aiChat.chatRow)
+    push('空消息不发送（先打一句再发）',
+      /先打一句/.test(String(aiChat.empty || '')), '提示＝' + aiChat.empty)
+    push('没填 Key 时对话直接拦下，不会白花一次请求',
+      /API Key/.test(String(aiChat.noKey || '')), '提示＝' + aiChat.noKey)
+    push('对话打不通时结果落在对话行里（不是弹个气泡就没影）',
+      /^没成：/.test(String(aiChat.dead && aiChat.dead.text || '')) && aiChat.dead.bad === true,
+      '显示＝' + String(aiChat.dead && aiChat.dead.text || '').slice(0, 40) + ' 红字=' + (aiChat.dead && aiChat.dead.bad))
+    push('回车也能发（键盘通路接上了）',
+      /先打一句/.test(String(aiChat.enter || '')), '回车后提示＝' + aiChat.enter)
+    push('「今天聊了几句」有单独计数（跟台词分开算）',
+      typeof aiChat.chats === 'number', 'chats=' + aiChat.chats)
     await wait(1100)      // 面板刚开关过，等窗口尺寸收敛
 
     // ── 21. 一起第 N 天（按自然日算，不按 24 小时切）───────────

@@ -704,6 +704,8 @@ html, body {
 }
 
 .hint.show { color: var(--indigo); }
+/* 出错就说清楚（对话失败、Key 不对），别只把字变灰让人以为没事 */
+.hint.bad { color: #b9544f; }
 
 /* ── 皮套选择 ───────────────────────────────────────── */
 .skin-trigger {

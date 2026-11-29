@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld('pet', {
   syncBounds: (p) => ipcRenderer.send('ui:sync-bounds', p),
   showMenu: () => ipcRenderer.send('ui:show-menu'),
   onOpenPanel: (cb) => ipcRenderer.on('ui:open-panel', () => cb()),
+  onOpenChat: (cb) => ipcRenderer.on('ui:open-chat', () => cb()),
   // 右键菜单直接指挥：walk / stretch / prone / sleep / stand
   onDo: (cb) => ipcRenderer.on('ui:do', (_e, what) => cb(what)),
   onOpenSkins: (cb) => ipcRenderer.on('ui:open-skins', () => cb()),
@@ -69,5 +70,7 @@ contextBridge.exposeInMainWorld('pet', {
   aiSay: (payload) => ipcRenderer.invoke('ai:say', payload),
   aiState: () => ipcRenderer.invoke('ai:state'),
   // 「试一下」：真发一次最小请求，当场告诉你通没通、多快、错在哪
-  aiTest: () => ipcRenderer.invoke('ai:test')
+  aiTest: () => ipcRenderer.invoke('ai:test'),
+  // 跟它说句话：你打一句，它回一句（历史只在内存里）
+  aiChat: (payload) => ipcRenderer.invoke('ai:chat', payload)
 })

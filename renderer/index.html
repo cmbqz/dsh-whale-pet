@@ -43,10 +43,19 @@
       <div class="row ai-row">
         <span class="label w">智能</span>
         <button id="btnAi" class="mini" title="开启后每句台词都是一次模型调用（花钱）">让它说话</button>
-        <button id="btnAiKey" class="mini" title="填 deepseek 的 API Key">填 Key</button>
+        <button id="btnAiKey" class="mini" title="填 API Key / 换模型 / 换接口">填 Key</button>
+        <button id="btnChat" class="mini" title="跟它说句话（你主动开口，回一句花一次钱）">说两句</button>
         <span id="aiBadge" class="sub">关 · 不花钱</span>
       </div>
       <div id="aiBox" class="hidden">
+        <!-- 对话：你打一句它回一句。它说的话显示在这一行下面，
+             不走台词气泡 —— 面板开着的时候气泡是不显示的 -->
+        <div id="chatRow" class="row hidden">
+          <span class="label w">对话</span>
+          <input id="chatInput" class="sel" type="text" placeholder="跟它说句话…" autocomplete="off" maxlength="200" />
+          <button id="chatSend" class="mini solid">发</button>
+        </div>
+        <div id="chatOut" class="hint hidden"></div>
         <div id="keyRow" class="row hidden">
           <span class="label w">API Key</span>
           <input id="apiKeyInput" class="sel" type="password" placeholder="sk-… 填了才能读余额" autocomplete="off" />

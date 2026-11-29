@@ -74,6 +74,11 @@ const aiBaseRow = document.getElementById('aiBaseRow')
 const aiBaseInput = document.getElementById('aiBaseInput')
 const aiTestRow = document.getElementById('aiTestRow')
 const aiTestOut = document.getElementById('aiTestOut')
+const btnChat = document.getElementById('btnChat')
+const chatRow = document.getElementById('chatRow')
+const chatInput = document.getElementById('chatInput')
+const chatSend = document.getElementById('chatSend')
+const chatOut = document.getElementById('chatOut')
 const dayTag = document.getElementById('dayTag')
 const lvTag = document.getElementById('lvTag')
 const peakNote = document.getElementById('peakNote')
@@ -868,6 +873,21 @@ function showSpeech(text, kind) {
 let aiSpent = 0
 let aiCalls = 0
 
+/** 给模型看的「现场情况」：台词和对话共用，免得两处说法不一致 */
+function aiCtx(event) {
+  return {
+    balance: lastSnapshot && lastSnapshot.balance,
+    todayUsage: lastSnapshot && lastSnapshot.todayUsage,
+    dailyBudget: lastSnapshot && lastSnapshot.dailyBudget,
+    peak: !!(lastSnapshot && lastSnapshot.peak),
+    mood: curMood,
+    lang: curLang,
+    unit: lastSnapshot && lastSnapshot.unit,
+    agentName: ((cfg.profiles || []).find((p) => p.id === cfg.activeProfile) || {}).name,
+    event
+  }
+}
+
 async function say(kind) {
   if (!cfg.say) return
   if (Date.now() - lastSayAt < 8000) return
@@ -875,20 +895,7 @@ async function say(kind) {
   // 开了模型就交给它说，说不了（没 key / 超上限 / 断网）立刻退回本地台词
   if (cfg.ai) {
     try {
-      const r = await window.pet.aiSay({
-        scene: kind,
-        ctx: {
-          balance: lastSnapshot && lastSnapshot.balance,
-          todayUsage: lastSnapshot && lastSnapshot.todayUsage,
-          dailyBudget: lastSnapshot && lastSnapshot.dailyBudget,
-          peak: !!(lastSnapshot && lastSnapshot.peak),
-          mood: curMood,
-          lang: curLang,
-          unit: lastSnapshot && lastSnapshot.unit,
-          agentName: ((cfg.profiles || []).find((p) => p.id === cfg.activeProfile) || {}).name,
-          event: kind
-        }
-      })
+      const r = await window.pet.aiSay({ scene: kind, ctx: aiCtx(kind) })
       if (r && r.ok && r.text) {
         aiSpent = r.spent || aiSpent
         aiCalls = r.calls || aiCalls
@@ -2164,6 +2171,12 @@ function relDay(ts) {
 }
 
 function render(data) {
+  /**
+   * 上一家的快照晚到了就别画。切档时两边在赛跑：新档的数据要发网络请求（WB 档尤其慢），
+   * 旧档那条快照可能后到 —— 一画就把「积分」顶回「¥ 余额」，看起来像切失败了。
+   * 主进程给每条快照都盖了 profile 章，认不上的直接丢。
+   */
+  if (data && data.profile && cfg && cfg.activeProfile && data.profile !== cfg.activeProfile) return
   lastSnapshot = data
 
   // WorkBuddy 那一档显示的是「积分」，不是钱，也不该拿 DeepSeek 的余额顶上去
@@ -2736,6 +2749,7 @@ function openAiBox() {
   keyForce = true
   aiBox.classList.remove('hidden')
   keyRow.classList.remove('hidden')
+  if (chatRow) chatRow.classList.remove('hidden')
   if (aiModelRow) aiModelRow.classList.remove('hidden')
   if (aiBaseRow) aiBaseRow.classList.remove('hidden')
   if (aiTestRow) aiTestRow.classList.remove('hidden')
@@ -2812,6 +2826,80 @@ if (btnAiTest) btnAiTest.addEventListener('click', async () => {
   pullAiState()
   relayout()
 })
+
+// ── 跟它说句话 ─────────────────────────────────────────
+// 它说的话写在这一行下面，不走台词气泡：面板开着的时候气泡是不显示的，
+// 走气泡等于你说一句它答一句你都看不见。
+function chatErrText(r) {
+  const e = String((r && r.error) || '未知原因')
+  if (e === 'no-key') return '先填 API Key'
+  if (e === 'empty') return '它没说出话来，再说一次'
+  if (e === 'too-soon') return '别急，一句一句来'
+  if (e === 'limit') return '今天聊够了，明天再聊'
+  return e.slice(0, 46)
+}
+
+function openChat() {
+  if (!bubbleOpen) setBubble(true)
+  openAiBox()
+  setTimeout(() => { try { chatInput.focus() } catch { /* 忽略 */ } }, 140)
+  relayout()
+}
+
+async function sendChat() {
+  if (!chatOut) return
+  const text = String((chatInput && chatInput.value) || '').trim()
+  chatOut.classList.remove('hidden')
+  if (!text) {
+    chatOut.textContent = '先打一句再发'
+    chatOut.className = 'hint bad'
+    return
+  }
+  if (!cfg.apiKey) {
+    chatOut.textContent = '还没填 API Key，它听不见'
+    chatOut.className = 'hint bad'
+    openAiBox()
+    return
+  }
+  if (chatSend && chatSend.disabled) return
+  if (chatSend) chatSend.disabled = true
+  chatOut.textContent = '它正在想…'
+  chatOut.className = 'hint'
+  relayout()
+  let r
+  try { r = await window.pet.aiChat({ text, ctx: aiCtx('chat') }) } catch (e) { r = { ok: false, error: String(e && e.message || e) } }
+  if (chatSend) chatSend.disabled = false
+  if (r && r.ok) {
+    chatOut.textContent = '它：' + r.text
+    chatOut.className = 'hint'
+    if (chatInput) chatInput.value = ''
+    sound.click()
+  } else {
+    chatOut.textContent = '没成：' + chatErrText(r)
+    chatOut.className = 'hint bad'
+  }
+  pullAiState()
+  relayout()
+}
+
+if (btnChat) btnChat.addEventListener('click', () => {
+  if (!cfg.apiKey) {
+    openAiBox()
+    aiHint.textContent = '要先填一个 API Key 才能对话（每句都会花钱）。'
+    try { apiKeyInput.focus() } catch { /* 忽略 */ }
+    return
+  }
+  openChat()
+  sound.click()
+})
+if (chatSend) chatSend.addEventListener('click', sendChat)
+if (chatInput) {
+  chatInput.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return
+    e.preventDefault()
+    sendChat()
+  })
+}
 
 btnAi.addEventListener('click', async () => {
   if (!cfg.ai && !cfg.apiKey) {
@@ -3796,6 +3884,9 @@ window.__petAi = () => ({
   modelRow: aiModelRow ? !aiModelRow.classList.contains('hidden') : false,
   baseRow: aiBaseRow ? !aiBaseRow.classList.contains('hidden') : false,
   testRow: aiTestRow ? !aiTestRow.classList.contains('hidden') : false,
+  chatRow: chatRow ? !chatRow.classList.contains('hidden') : false,
+  chatOut: chatOut ? chatOut.textContent : '',
+  chatOutBad: chatOut ? chatOut.classList.contains('bad') : false,
   model: cfg.aiModel || '',
   base: cfg.aiBaseUrl || '',
   testOut: aiTestOut ? aiTestOut.textContent : '',
@@ -3980,7 +4071,29 @@ window.pet.onConfig((next) => {
     next.activeProfile !== cfg.activeProfile
   const wasFocus = focusOn()
   const prevFav = (cfg && cfg.favAction) || 'auto'
+  const prevActive = cfg && cfg.activeProfile
   cfg = next
+  /**
+   * 切档要「立刻」看得见。WB 档的积分要靠网络接口取（慢的时候好几秒），
+   * 不先切单位的话面板会挂着上一家的 ¥ 和「余额」两个字 —— 看起来像点了没反应，
+   * 甚至像切到了别的档。所以先把「单位 / 手填入口」按新档摆好，余额先显示「—」，
+   * 等真数据回来再填。
+   */
+  if (agentsChanged && next.activeProfile && next.activeProfile !== prevActive) {
+    const p = (next.profiles || []).find((x) => x.id === next.activeProfile) || {}
+    render({
+      ...(lastSnapshot || {}),
+      profile: next.activeProfile,          // 盖上 NEW 档的章，否则会被上面那道「旧快照」闸拦掉
+      unit: p.unit === 'credit' ? 'credit' : 'cny',
+      balance: null,
+      todayUsage: null,
+      lastTurn: null,
+      source: 'loading',
+      manualEditable: p.kind !== 'dsh',
+      profileKind: p.kind || 'dsh',
+      hasApiKey: !!next.apiKey
+    })
+  }
   // 刚被设成专注：说一句，别让人以为它卡住了
   if (!wasFocus && focusOn()) {
     focusSeen = true
@@ -4009,6 +4122,16 @@ window.pet.onConfig((next) => {
 
 // 右键菜单里点「看余额明细」
 window.pet.onOpenPanel(() => setBubble(true))
+// 右键菜单里点「跟它说句话…」：展开面板 + 把对话输入框亮出来并聚焦
+window.pet.onOpenChat(() => {
+  if (!cfg.apiKey) {
+    setBubble(true)
+    openAiBox()
+    aiHint.textContent = '要先填一个 API Key 才能对话（每句都会花钱）。'
+    return
+  }
+  openChat()
+})
 
 window.pet.onData((data) => {
   lastSnapshot = data

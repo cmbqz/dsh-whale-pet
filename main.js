@@ -134,6 +134,7 @@ const DEFAULT_CONFIG = {
   aiCalls: 0,              // 今天已调用次数
   aiSpent: 0,              // 今天它自己花掉的 ¥（按 usage 估，只对官方域名估）
   aiDay: '',               // 上面两个数属于哪一天，跨天自动清零
+  aiChats: 0,              // 今天聊了几句（跟台词分开算，台词是它自己说，聊天是你说的）
   // 接口和模型都可以换：只要对方是 OpenAI 兼容的 /chat/completions 就能用
   // （硅基流动、Moonshot、本机 Ollama 的 http://127.0.0.1:11434/v1 都行）。
   aiBaseUrl: 'https://api.deepseek.com',
@@ -869,12 +870,19 @@ function aiIsOfficial() {
 let aiLastErr = null
 function aiNoteErr(msg) { aiLastErr = { msg: String(msg || '').slice(0, 120), at: Date.now() } }
 
+// 对话历史：只放在内存里，关掉程序就没了。你说的话不该留在磁盘上。
+let aiHistory = []
+const AI_CHAT_TURNS = 6      // 每次只带最近 6 轮，带太多纯烧钱
+let aiChatAt = 0
+
 function aiResetIfNewDay() {
   const d = dayKey(new Date())
   if (config.aiDay === d) return
   config.aiDay = d
   config.aiCalls = 0
   config.aiSpent = 0
+  config.aiChats = 0
+  aiHistory.length = 0            // 跨天了，昨天聊的就不带了
   saveConfig()
 }
 
@@ -898,6 +906,33 @@ function aiTokensOf(usage) {
 
 let aiLastAt = 0
 
+/** 人设：台词和对话共用一套，免得两处说法不一样（一处叫小鲸鱼、一处叫 AI 助手就很难看） */
+function aiSystemPrompt(ctx) {
+  const langName = ctx.lang === 'en' ? 'English' : ctx.lang === 'ja' ? 'Japanese' : '简体中文'
+  return [
+    '你是一只住在 Windows 桌面角落的鲸鱼女仆桌宠，名字叫小鲸鱼。',
+    '你在帮主人盯着' + (ctx.agentName || 'DeepSeek') + '的' + (ctx.unit === 'credit' ? '积分' : '余额') + '。',
+    '说话风格：慵懒、嘴硬心软、有点小脾气但不刻薄，不说敬语，不用颜文字，不解释自己是 AI。',
+    '每次只回一句话，不超过 22 个汉字（英文不超过 14 个词），不加引号，不换行。',
+    '语言：' + langName + '。'
+  ].join('\n')
+}
+
+/** 它知道的「现场事实」：余额、今日花费、预算、时段、心情 */
+function aiFacts(ctx) {
+  const money = (v) => (typeof v === 'number'
+    ? (ctx.unit === 'credit' ? Math.round(v) + ' 积分' : '¥' + v.toFixed(2))
+    : '未知')
+  return [
+    '当前余额：' + money(ctx.balance),
+    '今日已用：' + money(ctx.todayUsage),
+    '今日预算：' + money(ctx.dailyBudget),
+    '时段：' + (ctx.peak ? '高峰价' : '谷价'),
+    '心情：' + (ctx.mood || 'calm'),
+    '刚刚发生：' + (ctx.event || '没什么特别的事')
+  ].join('\n')
+}
+
 /**
  * 让模型说一句话。
  * ctx 由渲染层给：余额、今日花费、时段、心情、刚发生了什么。
@@ -917,25 +952,8 @@ async function aiAsk(payload) {
   const model = aiModelName()
   const ctx = (payload && payload.ctx) || {}
   const scene = (payload && payload.scene) || 'idle'
-  const langName = ctx.lang === 'en' ? 'English' : ctx.lang === 'ja' ? 'Japanese' : '简体中文'
-
-  const sys = [
-    '你是一只住在 Windows 桌面角落的鲸鱼女仆桌宠，名字叫小鲸鱼。',
-    '你在帮主人盯着' + (ctx.agentName || 'DeepSeek') + '的' + (ctx.unit === 'credit' ? '积分' : '余额') + '。',
-    '说话风格：慵懒、嘴硬心软、有点小脾气但不刻薄，不说敬语，不用颜文字，不解释自己是 AI。',
-    '每次只回一句话，不超过 22 个汉字（英文不超过 14 个词），不加引号，不换行。',
-    '语言：' + langName + '。'
-  ].join('\n')
-
-  const money = (v) => (typeof v === 'number' ? (ctx.unit === 'credit' ? v.toFixed(0) + ' 积分' : '¥' + v.toFixed(2)) : '未知')
-  const facts = [
-    '当前余额：' + money(ctx.balance),
-    '今日已用：' + money(ctx.todayUsage),
-    '今日预算：' + money(ctx.dailyBudget),
-    '时段：' + (ctx.peak ? '高峰价' : '谷价'),
-    '心情：' + (ctx.mood || 'calm'),
-    '刚刚发生：' + (ctx.event || '没什么特别的事')
-  ].join('\n')
+  const sys = aiSystemPrompt(ctx)
+  const facts = aiFacts(ctx)
 
   try {
     const res = await fetch(base + '/chat/completions', {
@@ -1030,7 +1048,83 @@ async function aiProbe() {
   }
 }
 
+/**
+ * 跟它说句话：你打一句，它回一句。
+ *
+ * 跟「让它说话」是两件事：
+ *   · 台词是它自己嘀咕，由场景触发，关着就一句不调（零 token 承诺）
+ *   · 对话是你主动开口，每次都是你点的那一下 —— 所以不要求先开「让它说话」，只要求有 Key
+ *   · 但它仍然会花钱，所以要限速、限句数，并且花的钱照样记在 aiSpent 里
+ *
+ * 历史只存内存：关掉程序就没了。会说的、说错的都不落盘。
+ */
+async function aiChat(payload) {
+  const text = String((payload && payload.text) || '').trim().slice(0, 200)
+  if (!text) return { ok: false, error: 'empty' }
+  if (!config.apiKey) { aiNoteErr('没填 API Key'); return { ok: false, error: 'no-key' } }
+  aiResetIfNewDay()
+  if ((config.aiChats || 0) >= (config.aiDailyLimit || 200)) {
+    return { ok: false, error: 'limit', chats: config.aiChats }
+  }
+  // 一句一句来：2.5 秒内不许再发，防手贱把额度刷光
+  if (Date.now() - aiChatAt < 2500) return { ok: false, error: 'too-soon' }
+
+  const base = aiBase()
+  const model = aiModelName()
+  const ctx = (payload && payload.ctx) || {}
+  const sys = aiSystemPrompt(ctx) + '\n\n现在是在跟主人对话：可以说得比自言自语长一点，但不超过 60 个汉字，只回一句话。'
+
+  const hist = aiHistory.slice(-AI_CHAT_TURNS * 2).map((m) => ({ role: m.role, content: m.content }))
+  const messages = [
+    { role: 'system', content: sys },
+    { role: 'system', content: '现场情况：\n' + aiFacts(ctx) },
+    ...hist,
+    { role: 'user', content: text }
+  ]
+
+  try {
+    const res = await fetch(base + '/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey },
+      body: JSON.stringify({ model, messages, max_tokens: 160, temperature: 1.0, stream: false }),
+      signal: AbortSignal.timeout(20000)
+    })
+    if (!res.ok) {
+      const t = await res.text().catch(() => '')
+      const err = 'HTTP ' + res.status + ' ' + t.replace(/\s+/g, ' ').slice(0, 90)
+      aiNoteErr(err)
+      return { ok: false, error: err }
+    }
+    const body = await res.json()
+    const reply = body && body.choices && body.choices[0] && body.choices[0].message
+      ? String(body.choices[0].message.content || '').trim().replace(/^["'「]|["'」]$/g, '')
+      : ''
+    if (!reply) { aiNoteErr('模型返回空内容'); return { ok: false, error: 'empty' } }
+
+    aiHistory.push({ role: 'user', content: text })
+    aiHistory.push({ role: 'assistant', content: reply })
+    if (aiHistory.length > AI_CHAT_TURNS * 2) aiHistory.splice(0, aiHistory.length - AI_CHAT_TURNS * 2)
+
+    const official = aiIsOfficial()
+    const cost = official ? aiCostOf(body.usage || {}) : null
+    config.aiChats = (config.aiChats || 0) + 1
+    if (cost != null) config.aiSpent = Number(((config.aiSpent || 0) + cost).toFixed(6))
+    saveConfig()
+    aiChatAt = Date.now()
+    aiLastErr = null
+    return {
+      ok: true, text: reply.slice(0, 300), cost, official,
+      tokens: aiTokensOf(body.usage || {}), chats: config.aiChats, spent: config.aiSpent
+    }
+  } catch (err) {
+    const msg = String(err && err.message || err).slice(0, 90)
+    aiNoteErr(msg)
+    return { ok: false, error: msg }
+  }
+}
+
 ipcMain.handle('ai:say', (_e, payload) => aiAsk(payload))
+ipcMain.handle('ai:chat', (_e, payload) => aiChat(payload))
 ipcMain.handle('ai:test', () => aiProbe())
 ipcMain.handle('ai:state', () => {
   aiResetIfNewDay()
@@ -1038,6 +1132,7 @@ ipcMain.handle('ai:state', () => {
     on: !!config.ai,
     hasKey: !!config.apiKey,
     calls: config.aiCalls || 0,
+    chats: config.aiChats || 0,
     limit: config.aiDailyLimit || 200,
     spent: config.aiSpent || 0,
     model: aiModelName(),
@@ -1392,7 +1487,11 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       // 需要让 canvas 读取本地图片像素（抠白底用），file:// 下必须放开
-      webSecurity: false
+      webSecurity: false,
+      // 窗口被别人盖住 / 程序在后台时，Chromium 默认把定时器和动画帧降频到 1fps，
+      // 表现就是「桌宠被挡住一会儿，再露出来时它还停在上一帧」。
+      // 桌宠本来就该一直在动，这里关掉降频。（自检里那条「走动时切到侧身帧」也一直被它害得偶发假红）
+      backgroundThrottling: false
     }
   })
 
@@ -2201,6 +2300,7 @@ function buildQuickMenu() {
   }
   return Menu.buildFromTemplate([
     { label: '看余额明细', click: () => send('ui:open-panel') },
+    { label: '跟它说句话…', click: () => send('ui:open-chat') },
     { type: 'separator' },
     // 不用等它自己想起来：直接指挥它做点什么
     { label: '让它做点什么', submenu: [
