@@ -425,6 +425,12 @@ function inkSize(c) {
  */
 function clipForState(name) {
   if (lifting && liftY > 6 && skinClips.lift) return 'lift'
+  // 扶边探头：贴着左边就用朝左的侧身帧，贴右边就用朝右的。
+  // 不用翻转正面图 —— 翻转会把脸的明暗一起翻过去，而且它是「侧身往外看」不是「转身」。
+  if (name === 'peek' && !walking) {
+    if (peekSide === 'left') return skinClips.walk_l ? 'walk_l' : (skinClips.walk ? 'walk' : 'stand')
+    return skinClips.walk ? 'walk' : (skinClips.walk_l ? 'walk_l' : 'stand')
+  }
   // 只要窗口真的在桌面上挪，就该用侧身走路帧 —— 不管是「无聊去走走」还是「被你戳烦了躲开」
   if (walking) {
     // 朝左优先用画好的朝左帧；没有才靠 walk 翻转（翻转会把明暗一起翻过去）
@@ -754,7 +760,8 @@ const I18N = {
       supine: ['翻个身躺平', '躺一下，就一下', '仰着比较舒服'],
       sleep: ['我眯一会儿…', '困了，睡一下', 'Zzz…'],
       crawl: ['无聊，爬两圈', '挪个位置', '到处看看', '活动活动手脚'],
-      back: ['背过身去，不理你了', '哼，转过去', '从背后看你干活']
+      back: ['背过身去，不理你了', '哼，转过去', '从背后看你干活'],
+      peek: ['外面好高…', '扶着这边往外看', '就站一会儿', '有点晃']
     },
     // 头顶胶囊的文案。峰时用 work / ending，谷时按 valleyKind 取一个
     bar: { work: '上班中', ending: '快下班了', night: '睡觉中', before: '还没上班',
@@ -790,7 +797,8 @@ const I18N = {
       supine: ['Flopping onto my back', 'Just lying down, briefly', 'Back feels better'],
       sleep: ['Napping a bit…', 'Sleepy, sleeping', 'Zzz…'],
       crawl: ['Bored, doing laps', 'Moving elsewhere', 'Looking around', 'Stretching my limbs'],
-      back: ['Turning my back on you', 'Hmph. Not looking', 'Watching you from behind']
+      back: ['Turning my back on you', 'Hmph. Not looking', 'Watching you from behind'],
+      peek: ['So high up here…', 'Leaning out to look', 'Just a moment', 'A bit wobbly']
     },
     bar: { work: 'Working', ending: 'Almost off', night: 'Asleep', before: 'Before shift',
            lunch: 'Lunch break', after: 'Off duty', weekend: 'Weekend', holiday: 'Holiday' },
@@ -823,7 +831,8 @@ const I18N = {
       supine: ['ごろっと仰向け', 'ちょっとだけ寝転ぶ', '仰向けが楽'],
       sleep: ['ちょっとお昼寝…', '眠い、寝るね', 'Zzz…'],
       crawl: ['ひま、ちょっと歩く', '場所を変えよう', 'あたりを見てくる', '手足を動かす'],
-      back: ['背中を向けた', 'ふん、見ない', '後ろから見てる']
+      back: ['背中を向けた', 'ふん、見ない', '後ろから見てる'],
+      peek: ['ここ、高い…', '端から覗いてみる', 'ちょっとだけ', 'ゆらゆらする']
     },
     bar: { work: '勤務中', ending: 'もうすぐ退勤', night: '寝てる', before: '始業前',
            lunch: 'お昼休み', after: '退勤', weekend: '週末', holiday: '休み' },
@@ -962,7 +971,9 @@ const POSES = {
   // 上班：皮套里有专门帧时用 POSES_ART.work；没有帧的皮套就退化成「站着办公」
   work:    { lean: 0,   sink: 0,  sqX: 1,    sqY: 1,    bend: 0,   shiftX: 0 },
   // 背身：真的画了背面就用那帧（形状全交给画）；没有的皮套会退回站姿，不会翻个面糊弄
-  back:    { lean: 0,   sink: 0,  sqX: 1,    sqY: 1,    bend: 0,   shiftX: 0 }
+  back:    { lean: 0,   sink: 0,  sqX: 1,    sqY: 1,    bend: 0,   shiftX: 0 },
+  // 扶边探头：站姿 / 侧身帧都行，往屏幕外探的那点倾斜在每帧按方向加
+  peek:    { lean: 0,   sink: 0,  sqX: 1,    sqY: 1,    bend: 0,   shiftX: 0 }
 }
 
 /**
@@ -985,7 +996,8 @@ const POSES_ART = {
   // 上班帧：坐姿已经画好了，弹簧只负责打字时的轻微起伏
   work:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
   // 背身帧同理：背对着你站着，弹簧只管呼吸
-  back:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 }
+  back:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
+  peek:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 }
 }
 
 // 当前皮套哪些姿势是「真帧」（帧图与站姿不同）；没有的一律走 POSES 的硬凑变形
@@ -1025,6 +1037,13 @@ let liftHold = false  // 调试口专用：钉住「拎着」的状态，给自�
 let liftV = 0
 let dragVX = 0        // 水平拖动速度（px/帧），用来驱动摆荡
 let crawlDir = 1      // 爬行方向：1 向右 / -1 向左（角色跟着翻面）
+// 扶边探头贴着屏幕的哪一边。撞边那一刻由主进程告知（walk-end 的 side），
+// 不知道就按「朝中间」猜 —— 猜错的后果只是探身方向反了，不影响别的。
+let peekSide = 'right'
+let lastWalkEnd = null   // 自检要能看见主进程到底报了哪一边
+// 撞边之后去扶边探头的概率。做成可调不是为了配置，是为了自检能把它钉成 0 ——
+// 「停住时应该换回原地爬帧」那条用例本来只测走动收尾，被随机探头一插就时红时绿。
+let peekChance = 0.55
 // 视线：窗口里的 mousemove 只在窗口内有效，鼠标跑到桌面上就断了，
 // 所以主进程每 90ms 报一次全局光标，这里换算成「从它这儿看过去」的方向。
 let cursorPt = null
@@ -1079,7 +1098,9 @@ const BEHAVIOR = {
   // 上班：坐得住，一坐几十秒到一分半；中间起身活动一下再坐下
   work:    { dwell: [45, 100], next: [['work', 5], ['stand', 3], ['stretch', 1]] },
   // 背身：闹别扭也就一会儿，站个几秒到十几秒就该转回来了
-  back:    { dwell: [5, 12],   next: [['stand', 6], ['crawl', 2], ['prone', 1]] }
+  back:    { dwell: [5, 12],   next: [['stand', 6], ['crawl', 2], ['prone', 1]] },
+  // 扶边探头：走到屏幕边站住往外看几秒，然后回来继续爬
+  peek:    { dwell: [4, 9],    next: [['crawl', 4], ['stand', 3], ['prone', 1]] }
 }
 
 // ── 头顶状态胶囊 ─────────────────────────────────────────
@@ -1610,7 +1631,10 @@ function enterState(name, withLine) {
 
   // 爬行 = 真的让窗口在桌面上挪，不是原地抖；走得更远一点，用户才看得见
   if (name === 'crawl') {
-    const dir = Math.random() < 0.5 ? -1 : 1
+    let dir = Math.random() < 0.5 ? -1 : 1
+    // 刚从「扶边探头」下来：朝屏幕里侧走。
+    // 不这样的话它贴着边站完又有一半概率往边上走，立刻再撞、再探头 —— 像卡在边上了。
+    if (from === 'peek') dir = peekSide === 'right' ? -1 : 1
     crawlDir = dir
     // 走动时长要盖住整个 crawl 停留期（7~12 秒），否则走一半就停下「站着爬」，
     // 看起来像卡住了 —— 这也是之前「没看到它爬」的一半原因。
@@ -1938,6 +1962,19 @@ function frameStep(now) {
   T.bend = base.bend
   T.shiftX = base.shiftX
   T.spin = 0
+
+  // 扶边探头：身子往屏幕外倾一点、脚底下往外挪一点 ——
+  // 它手扶着的那条边就是屏幕边，探出去才像在往下看。
+  if (curState === 'peek' && !action) {
+    const out = peekSide === 'left' ? -1 : 1
+    // 「探头探脑」：两秒半一个来回，往外探一点、收回来一点。
+    // 一动不动地侧身站着跟走路帧定格没区别，看起来像卡住了 —— 有节奏才像在看外面。
+    const probe = Math.sin(clock * 2.5) * 0.5 + 0.5
+    T.lean += out * (8.5 + probe * 4)
+    T.shiftX += out * (3.5 + probe * 2)
+    T.bend += out * 2.5
+    T.sink -= probe * 1.2
+  }
 
   // ② 环境层：呼吸 + 重心转移。三条不同周期的正弦叠加，永不正正好重复
   const asleep = curState === 'sleep'
@@ -3621,14 +3658,20 @@ window.pet.onWalkEnd((info) => {
   // notify=false：主进程刚说完，不用再回它一句 walk-stop。
   walking = false
   walkDeadline = 0
+  lastWalkEnd = info || null
   if (info && info.edge && curState === 'crawl') {
+    // 贴着哪一边：主进程会报，报得不清楚就按「离屏幕中线哪边远」自己判
+    const midX = Math.round((screen.availWidth || window.screen.width) / 2)
+    peekSide = (info.side === 'left' || info.side === 'right')
+      ? info.side
+      : ((window.screenX + 130) > midX ? 'right' : 'left')
     setTimeout(() => {
-      if (curState === 'crawl' && !bubbleOpen && cfg.roam !== false) {
-        // 往屏幕里侧走：贴到哪边就往反方向爬
-        const midX = Math.round((screen.availWidth || window.screen.width) / 2)
-        crawlDir = (window.screenX + 130) > midX ? -1 : 1
-        beginWalk(crawlDir, 2000 + Math.random() * 2200)
-      }
+      if (curState !== 'crawl' || bubbleOpen || cfg.roam === false) return
+      // 撞到边先扶着往外看几秒 —— 不是每次都看，每回都看就成循环动画了
+      if (Math.random() < peekChance) { enterState('peek', true); return }
+      // 否则老规矩：往屏幕里侧掉头继续爬
+      crawlDir = peekSide === 'right' ? -1 : 1
+      beginWalk(crawlDir, 2000 + Math.random() * 2200)
     }, 600)
   }
 })
@@ -4061,6 +4104,16 @@ window.__petTemper = () => {
 }
 // 自检用：只在内存里钉住档位（不写盘）
 window.__petTemperSet = (v) => { cfg = { ...cfg, temper: v || 'normal' }; return temperOf() }
+// 自检用：扶边探头——贴着哪一边、用了哪组帧、最近一次 walk-end 收到了什么
+window.__petPeek = () => ({
+  side: peekSide,
+  state: curState,
+  clip: curClipName,
+  lastWalkEnd
+})
+window.__petPeekSide = (v) => { peekSide = v === 'left' ? 'left' : 'right'; return peekSide }
+// 自检用：钉住「撞边后去不去探头」。设 0 = 只测走动收尾，不掺探头
+window.__petPeekChance = (v) => { peekChance = Math.max(0, Math.min(1, Number(v) || 0)); return peekChance }
 // 自检要看情绪存档能不能往返，以及离线衰减算得对不对
 window.__petMoodSet = (m) => {
   mood.pet = Number(m && m.pet) || 0

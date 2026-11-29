@@ -1654,7 +1654,7 @@ function createWindow() {
       const mode = process.env.PET_SHOT
       const wantOpen = mode === 'open' || mode === 'detail' || mode === 'skins' || mode === 'agent' || mode === 'ai'
       // PET_SHOT=prone|crawl|sleep|supine 可以指定姿势截图，用来核对真帧效果
-      const poseShot = ['stand', 'prone', 'crawl', 'sleep', 'supine', 'stretch', 'work', 'back'].includes(mode)
+      const poseShot = ['stand', 'prone', 'crawl', 'sleep', 'supine', 'stretch', 'work', 'back', 'peek'].includes(mode)
       setTimeout(async () => {
         try {
           if (poseShot) {
@@ -2046,7 +2046,7 @@ let walkTimer = null
  * 不发的话窗口停了、人还在原地踏步。
  * edge=true 表示撞到屏幕边缘（渲染层会掉头继续走）。
  */
-function walkStop(persist, edge) {
+function walkStop(persist, edge, dir) {
   const wasWalking = !!walkTimer
   if (walkTimer) { clearInterval(walkTimer); walkTimer = null }
   if (persist !== false && win && !win.isDestroyed()) {
@@ -2056,7 +2056,10 @@ function walkStop(persist, edge) {
     saveConfig()
   }
   if (wasWalking && win && !win.isDestroyed()) {
-    try { win.webContents.send('pet:walk-end', { edge: !!edge }) } catch { /* 忽略 */ }
+    // side 是「它现在贴着哪一边」：撞右边就是靠右站着，渲染层据此选朝左/朝右的侧身帧。
+    // 只说 edge:true 的话，渲染层只能靠猜，猜错就是「背对屏幕边」的怪姿势。
+    const side = edge ? ((Number(dir) || 0) >= 0 ? 'right' : 'left') : null
+    try { win.webContents.send('pet:walk-end', { edge: !!edge, side }) } catch { /* 忽略 */ }
   }
 }
 
@@ -2085,7 +2088,7 @@ function walkStart(dir, ms) {
     if (nx <= minX || nx >= maxX) {
       nx = Math.max(minX, Math.min(maxX, nx))
       win.setPosition(Math.round(nx), b.y)
-      walkStop(undefined, true)          // 撞边：通知渲染层并让它掉头
+      walkStop(undefined, true, d)       // 撞边：通知渲染层它贴着哪一边
       return
     }
     win.setPosition(Math.round(nx), b.y)

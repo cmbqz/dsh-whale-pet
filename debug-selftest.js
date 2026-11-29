@@ -703,6 +703,10 @@ module.exports = async function runSelfTest(win, ctx) {
     // 收起要走渲染层那条真实路径：只通知主进程的话气泡还亮着，走动会被它拦住
     await exec(`window.__petClose()`)
     await wait(400)
+    // 这一组只测「走动 ↔ 停住」的帧切换，不掺撞边探头（那条在第 27 组单独测）。
+    // 不钉成 0 的话，窗口刚好贴在边上时会随机进 peek，clip 就成了侧身帧 ——
+    // 不是坏了，是测的对象不一样了。
+    await exec(`window.__petPeekChance(0)`)
     await exec(`window.__petSetState('crawl')`)
     await wait(450)
     const walkSkin = await exec(`(() => {
@@ -723,6 +727,7 @@ module.exports = async function runSelfTest(win, ctx) {
       return { clip: s.clip, state: window.__petState().state }
     })()`)
     push('停住时换回原地爬的帧', stoppedSkin.clip === 'crawl', 'clip=' + stoppedSkin.clip)
+    await exec(`window.__petPeekChance(0.55)`)
     await exec(`window.__petSetState('stand')`)
     await wait(600)
 
@@ -1692,6 +1697,46 @@ module.exports = async function runSelfTest(win, ctx) {
     push('每个二级菜单自己也不膨胀（≤8 项，不用在里面再滚）',
       menuShape.subs.every((x) => x.n <= 8),
       menuShape.subs.map((x) => x.label + '=' + x.n).join(' '))
+
+    // ── 27. 扶边探头：撞到屏幕边会扶着往外看 ─────────────
+    // 帧选择：贴着左边用朝左帧、贴右边用朝右帧（不是把正面图翻个面）
+    const peekClip = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      const out = {}
+      try {
+        window.__petQuiet(true)
+        window.__petPeekSide('left'); window.__petSetState('peek'); await w(300)
+        out.left = window.__petPeek().clip
+        window.__petSetState('stand'); await w(220)
+        window.__petPeekSide('right'); window.__petSetState('peek'); await w(300)
+        out.right = window.__petPeek().clip
+        out.state = window.__petPeek().state
+      } finally {
+        window.__petSetState('stand'); window.__petQuiet(false)
+      }
+      return out
+    })()`)
+    push('扶边探头：贴左边用朝左帧、贴右边用朝右帧（不是翻转正面图）',
+      peekClip.left === 'walk_l' && peekClip.right === 'walk' && peekClip.state === 'peek',
+      '左=' + peekClip.left + ' 右=' + peekClip.right + ' state=' + peekClip.state)
+
+    // 真实撞边：把窗口挪到左边界，让它往左走 —— 主进程必须把「贴着哪一边」报上来
+    const boundsBeforeEdge = win.getBounds()
+    const { screen: eScreen } = require('electron')
+    const workArea = eScreen.getPrimaryDisplay().workArea
+    try {
+      win.setPosition(workArea.x - Math.round(boundsBeforeEdge.width * 0.30) + 2, boundsBeforeEdge.y)
+      await wait(300)
+      await exec(`window.pet.walk(-1, 500)`)
+      await wait(1000)
+      const edgeInfo = await exec(`window.__petPeek().lastWalkEnd`)
+      push('撞到屏幕边时它知道是哪一边（不是靠猜，猜错就成了背对边缘）',
+        !!(edgeInfo && edgeInfo.edge === true && edgeInfo.side === 'left'),
+        'walk-end = ' + JSON.stringify(edgeInfo))
+    } finally {
+      win.setPosition(boundsBeforeEdge.x, boundsBeforeEdge.y)
+      await wait(250)
+    }
 
     // ── 24. 稳定性四修 ───────────────────────────────────
     // ① 单实例：不只看代码，真拉起第二个进程去抢锁，它必须抢不到
