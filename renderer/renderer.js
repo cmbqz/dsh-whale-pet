@@ -452,6 +452,9 @@ function setClip(name) {
   // 侧身走路叠侧身走路 = 四条腿，走路叠趴下 = 重影。两套姿势的轮廓差得越远，
   // 叠出来越像鬼片。真帧本来就该像翻页一样切，靠下面的「落位压缩」补手感。
   useSprite(curClipName, 0, true)
+  // 有第二只（跟随的）就顺手把「现在用什么帧」推过去。它自己不长脑子，
+  // 全靠这一句跟着换 —— 不然两只一个在睡、一个在走，一眼就露馅。
+  try { window.pet.mirrorPush && window.pet.mirrorPush({ clip: curClipName }) } catch { /* 忽略 */ }
   if (prev && prev !== next && canSquash) {
     // 落位：新姿势落地时轻轻一压再弹回来，切帧才不显得「啪」一下
     lastSquashAt = Date.now()

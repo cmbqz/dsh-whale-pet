@@ -139,7 +139,8 @@ const DEFAULT_CONFIG = {
   // （硅基流动、Moonshot、本机 Ollama 的 http://127.0.0.1:11434/v1 都行）。
   aiBaseUrl: 'https://api.deepseek.com',
   aiModel: 'deepseek-chat',
-  metAt: 0                 // 第一次运行的时间戳：面板上「一起第 N 天」就靠它
+  metAt: 0,                // 第一次运行的时间戳：面板上「一起第 N 天」就靠它
+  mini: false              // 再来一只（跟随的小鲸鱼）。默认关：第二只窗口是额外的内存开销
 }
 
 let config = { ...DEFAULT_CONFIG }
@@ -281,6 +282,7 @@ function writeMood(m) {
 /** 托盘里改设置：存盘 + 刷新菜单 + 通知界面 */
 function updateConfig(patch) {
   const focusChanged = patch && 'focusUntil' in patch && Number(patch.focusUntil) !== Number(config.focusUntil)
+  const scaleChanged = patch && 'scale' in patch && Number(patch.scale) !== Number(config.scale)
   config = { ...config, ...patch }
   saveConfig()
   if (tray) tray.setContextMenu(buildTrayMenu())
@@ -288,6 +290,11 @@ function updateConfig(patch) {
   if (win && !win.isDestroyed()) {
     try { win.webContents.send('config:changed', { ...config }) } catch { /* 忽略 */ }
     applyBounds(expanded)      // 改了大小立刻按新尺寸重排，不用等下次切换
+  }
+  // 第二只跟着主宠一起放大缩小，别出现「大的旁边站个小的」那种错位感
+  if (scaleChanged && miniWin && !miniWin.isDestroyed()) {
+    const sz = miniSize()
+    try { miniWin.setSize(sz.w, sz.h, false) } catch { /* 忽略 */ }
   }
 }
 
@@ -1497,7 +1504,7 @@ function createWindow() {
 
   win.setAlwaysOnTop(config.alwaysOnTop, 'screen-saver')
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'))
-  win.on('closed', () => { win = null; trace('window-closed', '窗口被关闭（win=null）') })
+  win.on('closed', () => { win = null; trace('window-closed', '窗口被关闭（win=null）'); closeMini() })
   win.on('hide', () => trace('window-hide', '窗口被隐藏'))
   win.on('unresponsive', () => trace('window-unresponsive', '窗口无响应'))
   win.webContents.on('render-process-gone', (_e, d) => trace('render-gone-detail', JSON.stringify(d)))
@@ -1667,6 +1674,15 @@ function createWindow() {
               await new Promise((r) => setTimeout(r, 900))
             }
           }
+          // 第二只：单独截一张，用来核对它画得对不对（主窗口那张截不到它）
+          if (mode === 'mini') {
+            await win.webContents.executeJavaScript(`window.pet.miniSet(true)`)
+            await new Promise((r) => setTimeout(r, 1900))
+            if (miniWin && !miniWin.isDestroyed()) {
+              const shot2 = await miniWin.webContents.capturePage()
+              fs.writeFileSync(path.join(__dirname, 'shot-mini.png'), shot2.toPNG())
+            }
+          }
           const alpha = await win.webContents.executeJavaScript(`(() => {
             const c = document.getElementById('whale')
             const x = c.getContext('2d')
@@ -1691,6 +1707,110 @@ function createWindow() {
     })
   }
 }
+
+
+// ── 跟随的那只（多宠物同屏）────────────────────────────────
+/**
+ * 它就是主宠的镜子：主宠换什么姿势，它跟着换；主宠走到哪，它跟着挪。
+ * 故意不做第二套状态机 —— 两只各自乱动会立刻看起来像 bug（一只在走、一只在睡）。
+ * 渲染用单独的小页面（renderer/mini.html），主宠那份代码不用为了它改一行。
+ */
+let miniWin = null
+let miniFollowTimer = null
+
+/** 贴在主宠左后方，且不出屏幕 */
+function miniBounds() {
+  if (!win || win.isDestroyed() || !miniWin || miniWin.isDestroyed()) return null
+  const b = win.getBounds()
+  const m = miniWin.getBounds()
+  let x = b.x - Math.round(m.width * 0.62)
+  const y = b.y + b.height - m.height
+  const d = screen.getDisplayNearestPoint({ x: b.x + Math.round(b.width / 2), y: b.y + Math.round(b.height / 2) })
+  const wa = d.workArea
+  if (x < wa.x + 2) x = wa.x + 2
+  if (x + m.width > wa.x + wa.width - 2) x = wa.x + wa.width - m.width - 2
+  const yy = Math.max(wa.y + 2, Math.min(wa.y + wa.height - m.height - 2, y))
+  return { x: Math.round(x), y: Math.round(yy) }
+}
+
+function miniSize() {
+  const w = Math.max(110, Math.round(190 * scaleFactor()))
+  return { w, h: Math.round(w / 0.66) }
+}
+
+function openMini() {
+  if (miniWin && !miniWin.isDestroyed()) return miniWin
+  if (!win || win.isDestroyed()) return null
+  const { w, h } = miniSize()
+  miniWin = new BrowserWindow({
+    width: w,
+    height: h,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    skipTaskbar: true,
+    focusable: false,
+    hasShadow: false,
+    alwaysOnTop: config.alwaysOnTop,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: false,
+      backgroundThrottling: false      // 被挡住也得继续动，理由同主窗口
+    }
+  })
+  miniWin.setAlwaysOnTop(config.alwaysOnTop, 'screen-saver')
+  // 它只是跟着，不抢你的点击：整块窗口鼠标穿透
+  miniWin.setIgnoreMouseEvents(true)
+  miniWin.loadFile(path.join(__dirname, 'renderer', 'mini.html'),
+    { query: { skin: config.skin || 'whale-maid' } })
+  miniWin.webContents.once('did-finish-load', () => {
+    const p = miniBounds()
+    if (p) miniWin.setPosition(p.x, p.y, false)
+    // 刚开出来的第二只要「立刻就是主宠现在的样子」。
+    // 不等下一次换姿势再同步 —— 中间那段会显示站姿，看着像两只不同步。
+    setTimeout(async () => {
+      if (!miniWin || miniWin.isDestroyed() || !win || win.isDestroyed()) return
+      try {
+        const clip = await win.webContents.executeJavaScript('(window.__petSkin && window.__petSkin().clip) || ""')
+        if (clip) miniWin.webContents.send('mirror:state', { clip })
+      } catch { /* 主宠还没准备好就等它自己推 */ }
+    }, 320)
+  })
+  miniWin.on('closed', () => { miniWin = null })
+  if (miniFollowTimer) clearInterval(miniFollowTimer)
+  // 主宠走动 / 拖拽 / 换大小都是在挪窗口，跟着它的 bounds 走最省事，
+  // 也不用在走动那条热路径里插一句「顺便搬一下第二只」。
+  miniFollowTimer = setInterval(() => {
+    const p = miniBounds()
+    if (!p) return
+    const cur = miniWin.getBounds()
+    if (cur.x !== p.x || cur.y !== p.y) miniWin.setPosition(p.x, p.y, false)
+  }, 70)
+  miniFollowTimer.unref?.()
+  return miniWin
+}
+
+function closeMini() {
+  if (miniFollowTimer) { clearInterval(miniFollowTimer); miniFollowTimer = null }
+  if (miniWin && !miniWin.isDestroyed()) {
+    try { miniWin.close() } catch { /* 忽略 */ }
+  }
+  miniWin = null
+}
+
+ipcMain.handle('mini:set', (_e, on) => {
+  const want = !!on
+  updateConfig({ mini: want })
+  if (want) openMini(); else closeMini()
+  return { ok: true, mini: want, windows: miniWin && !miniWin.isDestroyed() }
+})
+
+ipcMain.on('mirror:push', (_e, s) => {
+  if (!miniWin || miniWin.isDestroyed() || !s) return
+  try { miniWin.webContents.send('mirror:state', s) } catch { /* 忽略 */ }
+})
 
 ipcMain.on('window:set-ignore-mouse', (_e, ignore) => {
   if (!win) return
@@ -2317,6 +2437,11 @@ function buildQuickMenu() {
     // 常用动作：只调权重，不锁死。加在右键菜单里而不是面板里 ——
     // 面板一展开窗口就很大了，再加一行又要往上长一截，不值当。
     { label: '常用动作（当前：' + favLabelOf(config.favAction) + '）', submenu: favSubmenu() },
+    // 多宠物同屏：第二只只会跟着做，不会自己乱跑
+    { label: '再来一只（跟着它做）', type: 'checkbox', checked: !!config.mini, click: (item) => {
+      updateConfig({ mini: item.checked })
+      if (item.checked) openMini(); else closeMini()
+    } },
     { label: focusMenuLabel(), submenu: focusSubmenu() },
     { type: 'separator' },
     ...agentMenuItems(),
@@ -2519,6 +2644,8 @@ app.whenReady().then(() => {
   createTray()
   // 上次退出时还在专注窗口里（focusUntil 存盘了）→ 把托盘标签续上，别显示成「没在专注」
   scheduleFocusMenuRefresh()
+  // 上次关程序时「跟随的那只」是开着的，就把它放回来
+  if (config.mini) setTimeout(() => openMini(), 1200)
 
   setInterval(async () => {
     if (!win || win.isDestroyed()) return

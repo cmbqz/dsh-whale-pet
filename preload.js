@@ -33,6 +33,11 @@ contextBridge.exposeInMainWorld('pet', {
   showMenu: () => ipcRenderer.send('ui:show-menu'),
   onOpenPanel: (cb) => ipcRenderer.on('ui:open-panel', () => cb()),
   onOpenChat: (cb) => ipcRenderer.on('ui:open-chat', () => cb()),
+  // 「跟随的那只」：主宠换姿势时推给第二个窗口（它自己不长脑子，只跟着做）
+  onMirror: (cb) => ipcRenderer.on('mirror:state', (_e, s) => cb(s)),
+  mirrorPush: (s) => ipcRenderer.send('mirror:push', s),
+  // 开关「跟随的那只」
+  miniSet: (on) => ipcRenderer.invoke('mini:set', on),
   // 右键菜单直接指挥：walk / stretch / prone / sleep / stand
   onDo: (cb) => ipcRenderer.on('ui:do', (_e, what) => cb(what)),
   onOpenSkins: (cb) => ipcRenderer.on('ui:open-skins', () => cb()),

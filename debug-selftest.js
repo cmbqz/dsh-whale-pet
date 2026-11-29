@@ -14,6 +14,7 @@
 
 const fs = require('node:fs')
 const path = require('node:path')
+const { BrowserWindow } = require('electron')
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -1524,6 +1525,41 @@ module.exports = async function runSelfTest(win, ctx) {
       '画布 ' + backPose.max.w + '×' + backPose.max.h + '（应为 1024×1536）')
     push('常用动作选「背过身去」→ 当场转过去',
       backPose.viaFav === 'back', '选之后 state=' + backPose.viaFav)
+
+    // ── 23. 多宠物同屏：再来一只（跟着它做）─────────────────
+    const miniOf = () => BrowserWindow.getAllWindows().filter(
+      (w) => !w.isDestroyed() && String(w.webContents.getURL()).includes('mini.html'))
+    const winCount = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed()).length
+    push('默认只有一只（第二只是可选项，不偷偷开）', winCount === 1, '窗口数=' + winCount)
+
+    await exec(`window.pet.miniSet(true)`)
+    await wait(1500)
+    const minis = miniOf()
+    const miniReady = minis.length
+      ? await minis[0].webContents.executeJavaScript('window.__miniReady()').catch(() => false)
+      : false
+    push('开了之后真的多出第二只，而且画出来了',
+      minis.length === 1 && miniReady === true,
+      '第二只窗口=' + minis.length + ' 画面就绪=' + miniReady)
+
+    await exec(`window.__petQuiet(true); window.__petSetState('prone')`)
+    // 轮询而不是「等 800ms 读一次」：推送是异步的，忙的时候一次不够
+    let miniClip = ''
+    for (let i = 0; i < 12; i++) {
+      await wait(250)
+      miniClip = minis.length
+        ? await minis[0].webContents.executeJavaScript('window.__miniClip()').catch(() => '')
+        : ''
+      if (miniClip === 'prone') break
+    }
+    await exec(`window.__petSetState('stand'); window.__petQuiet(false)`)
+    push('主宠趴下，第二只跟着趴（不是各干各的）', miniClip === 'prone', '第二只 clip=' + miniClip)
+
+    await exec(`window.pet.miniSet(false)`)
+    await wait(900)
+    const afterClose = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed()).length
+    push('关掉之后第二只窗口不留残影', afterClose === 1 && miniOf().length === 0,
+      '窗口数=' + afterClose + ' 残留=' + miniOf().length)
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
   } finally {
