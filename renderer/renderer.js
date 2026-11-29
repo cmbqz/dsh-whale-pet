@@ -748,7 +748,8 @@ const I18N = {
       prone: ['累了，趴一下', '地面凉凉的，趴会儿', '不想站了', '趴一下就好'],
       supine: ['翻个身躺平', '躺一下，就一下', '仰着比较舒服'],
       sleep: ['我眯一会儿…', '困了，睡一下', 'Zzz…'],
-      crawl: ['无聊，爬两圈', '挪个位置', '到处看看', '活动活动手脚']
+      crawl: ['无聊，爬两圈', '挪个位置', '到处看看', '活动活动手脚'],
+      back: ['背过身去，不理你了', '哼，转过去', '从背后看你干活']
     },
     // 头顶胶囊的文案。峰时用 work / ending，谷时按 valleyKind 取一个
     bar: { work: '上班中', ending: '快下班了', night: '睡觉中', before: '还没上班',
@@ -782,7 +783,8 @@ const I18N = {
       prone: ['Tired, lying down', "Floor's cool, staying here", "Don't wanna stand", 'Just a short rest'],
       supine: ['Flopping onto my back', 'Just lying down, briefly', 'Back feels better'],
       sleep: ['Napping a bit…', 'Sleepy, sleeping', 'Zzz…'],
-      crawl: ['Bored, doing laps', 'Moving elsewhere', 'Looking around', 'Stretching my limbs']
+      crawl: ['Bored, doing laps', 'Moving elsewhere', 'Looking around', 'Stretching my limbs'],
+      back: ['Turning my back on you', 'Hmph. Not looking', 'Watching you from behind']
     },
     bar: { work: 'Working', ending: 'Almost off', night: 'Asleep', before: 'Before shift',
            lunch: 'Lunch break', after: 'Off duty', weekend: 'Weekend', holiday: 'Holiday' },
@@ -813,7 +815,8 @@ const I18N = {
       prone: ['疲れた、うつぶせ', '床がひんやり、ここにいる', '立ちたくない', 'ちょっとだけ'],
       supine: ['ごろっと仰向け', 'ちょっとだけ寝転ぶ', '仰向けが楽'],
       sleep: ['ちょっとお昼寝…', '眠い、寝るね', 'Zzz…'],
-      crawl: ['ひま、ちょっと歩く', '場所を変えよう', 'あたりを見てくる', '手足を動かす']
+      crawl: ['ひま、ちょっと歩く', '場所を変えよう', 'あたりを見てくる', '手足を動かす'],
+      back: ['背中を向けた', 'ふん、見ない', '後ろから見てる']
     },
     bar: { work: '勤務中', ending: 'もうすぐ退勤', night: '寝てる', before: '始業前',
            lunch: 'お昼休み', after: '退勤', weekend: '週末', holiday: '休み' },
@@ -950,7 +953,9 @@ const POSES = {
   sleep:   { lean: -13, sink: 3,  sqX: 1.12, sqY: 0.66, bend: 9,   shiftX: 0 },
   crawl:   { lean: 10,  sink: 1,  sqX: 1.05, sqY: 0.90, bend: 8,   shiftX: 0 },
   // 上班：皮套里有专门帧时用 POSES_ART.work；没有帧的皮套就退化成「站着办公」
-  work:    { lean: 0,   sink: 0,  sqX: 1,    sqY: 1,    bend: 0,   shiftX: 0 }
+  work:    { lean: 0,   sink: 0,  sqX: 1,    sqY: 1,    bend: 0,   shiftX: 0 },
+  // 背身：真的画了背面就用那帧（形状全交给画）；没有的皮套会退回站姿，不会翻个面糊弄
+  back:    { lean: 0,   sink: 0,  sqX: 1,    sqY: 1,    bend: 0,   shiftX: 0 }
 }
 
 /**
@@ -971,7 +976,9 @@ const POSES_ART = {
   // 悬空帧：四肢已经画成下垂的了，这里只留「被拎着」该有的摆动，不再拉长
   lift:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
   // 上班帧：坐姿已经画好了，弹簧只负责打字时的轻微起伏
-  work:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 }
+  work:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 },
+  // 背身帧同理：背对着你站着，弹簧只管呼吸
+  back:    { lean: 0, sink: 0, sqX: 1, sqY: 1, bend: 0, shiftX: 0 }
 }
 
 // 当前皮套哪些姿势是「真帧」（帧图与站姿不同）；没有的一律走 POSES 的硬凑变形
@@ -1053,7 +1060,9 @@ const BEHAVIOR = {
   sleep:   { dwell: [45, 110], next: [['prone', 2], ['stand', 5]] },
   crawl:   { dwell: [7, 12],   next: [['stand', 3], ['crawl', 3], ['prone', 2]] },
   // 上班：坐得住，一坐几十秒到一分半；中间起身活动一下再坐下
-  work:    { dwell: [45, 100], next: [['work', 5], ['stand', 3], ['stretch', 1]] }
+  work:    { dwell: [45, 100], next: [['work', 5], ['stand', 3], ['stretch', 1]] },
+  // 背身：闹别扭也就一会儿，站个几秒到十几秒就该转回来了
+  back:    { dwell: [5, 12],   next: [['stand', 6], ['crawl', 2], ['prone', 1]] }
 }
 
 // ── 头顶状态胶囊 ─────────────────────────────────────────
@@ -1240,6 +1249,9 @@ function nextOptions(state) {
   let pairs = b.next.slice()          // slice：不能把偏好写回 BEHAVIOR 里
   const urge = workUrge()
   if (urge > 0 && state === 'stand') pairs.push(['work', urge])
+  // 闷久了会背过身去（不理你）。权重压得低：多数时候它还是愿意面对你，
+  // 不然一整天对着个后脑勺就成了摆设。
+  if (state === 'stand' && mood.bore > 12 && artPoses.back) pairs.push(['back', 2])
   const fav = favAction()
   if (fav !== 'auto' && fav !== state && POSES[fav]) {
     const i = pairs.findIndex(([n]) => n === fav)
@@ -3558,7 +3570,7 @@ window.pet.onDo((what) => {
     }, 240)
     return
   }
-  if (['stretch', 'supine', 'prone', 'sleep', 'stand', 'work'].includes(what)) {
+  if (['stretch', 'supine', 'prone', 'sleep', 'stand', 'work', 'back'].includes(what)) {
     if (bubbleOpen) setBubble(false)     // 面板挡在它前面，动作就白做了
     enterState(what, true)
   }

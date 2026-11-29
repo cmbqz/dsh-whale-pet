@@ -1608,7 +1608,7 @@ function createWindow() {
       const mode = process.env.PET_SHOT
       const wantOpen = mode === 'open' || mode === 'detail' || mode === 'skins' || mode === 'agent' || mode === 'ai'
       // PET_SHOT=prone|crawl|sleep|supine 可以指定姿势截图，用来核对真帧效果
-      const poseShot = ['stand', 'prone', 'crawl', 'sleep', 'supine', 'stretch', 'work'].includes(mode)
+      const poseShot = ['stand', 'prone', 'crawl', 'sleep', 'supine', 'stretch', 'work', 'back'].includes(mode)
       setTimeout(async () => {
         try {
           if (poseShot) {
@@ -2236,7 +2236,8 @@ const FAV_LABELS = [
   ['supine', '躺着'],
   ['sleep', '睡觉'],
   ['stretch', '伸懒腰'],
-  ['work', '坐桌前（上班）']
+  ['work', '坐桌前（上班）'],
+  ['back', '背过身去']
 ]
 
 function favLabelOf(v) {
@@ -2309,6 +2310,7 @@ function buildQuickMenu() {
       { label: '趴一会儿', click: () => send('ui:do', 'prone') },
       { label: '睡一会儿', click: () => send('ui:do', 'sleep') },
       { label: '站起来', click: () => send('ui:do', 'stand') },
+      { label: '背过身去', click: () => send('ui:do', 'back') },
       { type: 'separator' },
       { label: '换皮套…', click: () => { send('ui:open-panel'); setTimeout(() => send('ui:open-skins'), 600) } }
     ] },

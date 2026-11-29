@@ -1487,6 +1487,43 @@ module.exports = async function runSelfTest(win, ctx) {
     push('一起第 N 天：当天算第 1 天，四天前算第 5 天',
       daysT.today.days === 1 && daysT.past.days === 5 && daysT.past.tag === '第 5 天',
       '今天=' + daysT.today.days + ' 天 四天前=' + daysT.past.days + ' 天（标签「' + daysT.past.tag + '」）')
+
+    // ── 22. 背身：真有背面帧，不是把站姿翻个面 ──────────────
+    const backPose = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      const orig = await window.pet.getConfig()
+      const out = {}
+      try {
+        window.__petQuiet(true)
+        window.__petSetState('stand')
+        await w(260)
+        out.clips = window.__petSkin().clips
+        out.max = window.__petSkin().max
+        window.__petSetState('back')
+        await w(320)
+        out.clip = window.__petSkin().clip
+        out.state = window.__petState().state
+        // 常用动作里选「背过身去」也要当场转过去（跟「趴着」那条一个待遇）
+        window.__petSetState('stand')
+        await w(220)
+        await window.pet.setConfig({ favAction: 'back' })
+        await w(430)
+        out.viaFav = window.__petState().state
+      } finally {
+        await window.pet.setConfig({ favAction: orig.favAction || 'auto' })
+        window.__petSetState('stand')
+        window.__petQuiet(false)
+      }
+      return out
+    })()`)
+    push('背身用的是专门画好的背面帧（不是拿站姿翻个面）',
+      backPose.clips.includes('back') && backPose.clip === 'back' && backPose.state === 'back',
+      '帧组含 back=' + backPose.clips.includes('back') + ' 切过去 clip=' + backPose.clip + ' state=' + backPose.state)
+    push('加了背面帧之后画布没被撑大（切姿势不会整体缩水）',
+      backPose.max.w === 1024 && backPose.max.h === 1536,
+      '画布 ' + backPose.max.w + '×' + backPose.max.h + '（应为 1024×1536）')
+    push('常用动作选「背过身去」→ 当场转过去',
+      backPose.viaFav === 'back', '选之后 state=' + backPose.viaFav)
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
   } finally {

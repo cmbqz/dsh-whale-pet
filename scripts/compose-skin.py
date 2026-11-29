@@ -49,6 +49,8 @@ FRAMES = [
     ('walk_l1.png', 'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T07-06-20.png', 'fit'),
     # 被拎在半空：脚离地、四肢下垂，比拿站姿硬拉长可信得多
     ('lift.png',    'art-raw/IMPORTANT__this_is_NOT_a_front_2026-11-28T07-05-42.png', 'fit'),
+    # 背身：真的画了背面（后脑、围裙蝴蝶结、后裙摆），不是拿站姿翻个面糊弄
+    ('back.png',    'art-raw/Same_exact_chibi_character__sa_2026-11-29T10-58-47.png', 1.046),
 ]
 
 # 同一段动画的各帧必须用同一个缩放比，否则播起来会「呼吸」——忽大忽小
