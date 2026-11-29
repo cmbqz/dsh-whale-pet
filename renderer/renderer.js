@@ -441,6 +441,24 @@ function clipForState(name) {
   return name
 }
 
+/**
+ * 抛掷期间的强制帧，优先级高于状态机：
+ *   飞在空中 → 用「被拎着」那帧（四肢垂着，比站姿可信）
+ *   刚砸到地上 → 用「俯视」那帧（从上往下看它摊在那儿）；皮套没画就退到「趴」
+ * 没有的帧一律往下退，绝不拿站姿硬凑。
+ */
+function throwClip() {
+  // 兜底：飞行通知丢了（窗口忙、进程被挂起）也总会停下来，不能一直挂在悬空帧上
+  if (flying && flyingAt && Date.now() - flyingAt > 8000) { flying = false; throwTilt = 0 }
+  if (splatUntil > Date.now()) {
+    if (skinClips.top) return 'top'
+    if (skinClips.prone) return 'prone'
+    return ''
+  }
+  if (flying) return skinClips.lift ? 'lift' : ''
+  return ''
+}
+
 function setClip(name) {
   const want = clipForState(name)
   const next = skinClips[want] ? want : 'stand'
@@ -1036,6 +1054,14 @@ let liftY = 0         // 当前离地高度（正=抬起，画面上用 -liftY �
 let liftHold = false  // 调试口专用：钉住「拎着」的状态，给自检和截图用
 let liftV = 0
 let dragVX = 0        // 水平拖动速度（px/帧），用来驱动摆荡
+// ── 被扔出去 ──────────────────────────────────────────
+// 松手甩得够快，主进程会把窗口真的沿抛物线扔出去（撞墙会弹、落地会滑）。
+// 这边负责「演」：飞在空中用被拎着那帧、身体顺着方向倾；砸到地上换成俯视摊平帧。
+// 位移完全不用管 —— 窗口自己在飞，渲染层再补位移就成了两倍速。
+let flying = false
+let flyingAt = 0      // 起飞时刻：万一「落地」那条通知丢了，超过 8 秒自己收回站姿
+let splatUntil = 0    // 砸到地上之后「摊着」到什么时候（之后自己爬起来）
+let throwTilt = 0     // 飞行途中身体倾斜角度（度）
 let crawlDir = 1      // 爬行方向：1 向右 / -1 向左（角色跟着翻面）
 // 扶边探头贴着屏幕的哪一边。撞边那一刻由主进程告知（walk-end 的 side），
 // 不知道就按「朝中间」猜 —— 猜错的后果只是探身方向反了，不影响别的。
@@ -2091,6 +2117,11 @@ function frameStep(now) {
     T.lean = base.lean + beat * 0.35
   }
 
+  // 飞在空中：身体顺着飞出去的方向倾（不是翻转 —— 翻转交给「俯视帧」演）
+  if (flying) T.lean += throwTilt
+  // 摊在地上那一下：横向摊开一点，才像「被摔平了」而不是自觉趴下
+  if (splatUntil > Date.now()) { T.sqX += 0.14; T.sqY -= 0.12 }
+
   // ④ 弹簧
   sanitizeTargets()
   for (const k in SPRING) stepSpring(dt, k)
@@ -2108,7 +2139,7 @@ function frameStep(now) {
   // walkStart，通知就永远不会来），就地收回站姿，别让它一直侧着身僵在那儿。
   {
     if (walking && walkDeadline && Date.now() > walkDeadline) stopWalking()
-    const want = clipForState(curState)
+    const want = throwClip() || clipForState(curState)
     if (want !== curClipName && skinClips[want]) setClip(want)
   }
 
@@ -2178,7 +2209,7 @@ function frameStep(now) {
 
   // 影子跟着身体一起变；被拎起来时离地，影子要缩小、变淡
   const spread = Math.max(0.55, Math.min(1.9, s.sqX / Math.max(0.5, s.sqY)))
-  const air = Math.min(1, liftY / 13)                       // 0=踩地 1=完全离地
+  const air = flying ? 1 : Math.min(1, liftY / 13)           // 0=踩地 1=完全离地
   shadow.style.opacity = String(Math.max(0.12, Math.min(0.95, 0.85 / spread * 0.9 * (1 - air * 0.55))))
   shadow.style.transform =
     'translateX(' + (s.shiftX * 0.5).toFixed(1) + 'px)' +
@@ -2202,8 +2233,10 @@ function frameStep(now) {
       }
     }
     // 被拎起来时，皮套要是有专门的提起帧就换过去
-    if (lifting) setClip('lift')
-    else if (curClipName === 'lift') setClip(curState)
+    const forced = throwClip()
+    if (forced) { if (curClipName !== forced) setClip(forced) }
+    else if (lifting) setClip('lift')
+    else if (curClipName === 'lift' || curClipName === 'top') setClip(curState)
   }
 
   // ⑥ 画布形变（降频绘制：姿势参数变化很慢，没必要每帧重画整张身子）
@@ -3297,6 +3330,10 @@ whaleWrap.addEventListener('mousedown', (e) => {
   pressing = true
   dragging = false
   lifting = true            // 一按下去就被「捏住」，脚离地一点
+  // 半空中被抓住：飞行动画立刻交还给「拎着」，别一边飞一边被拎
+  flying = false
+  splatUntil = 0
+  throwTilt = 0
   holdFired = false
   pressAt = Date.now()
   startX = e.screenX
@@ -3471,6 +3508,36 @@ window.pet.onDragCancel(() => {
   if (dragging || pressing) finishDrag(true)
 })
 
+// ── 被扔出去：飞 → 砸地 → 摊一会儿 → 自己爬起来 ──────────
+window.pet.onThrown((p) => {
+  const phase = p && p.phase
+  if (phase === 'fly') {
+    flying = true
+    flyingAt = Date.now()
+    splatUntil = 0
+    throwTilt = Math.max(-13, Math.min(13, (Number(p.vx) || 0) / 220))
+    // 拎着的手已经松了，但「在空中」这件事得由飞行动画接管，别再让它自己走
+    stopWalking(false)
+    if (curState === 'sleep') { stopZzz(); curState = 'stand' }
+    return
+  }
+  if (phase === 'hit') {
+    flying = false
+    // 摊在地上 1.1 秒：有俯视帧就用俯视帧（从上往下看它被摔平了），没有就用「趴」
+    splatUntil = Date.now() + 1100
+    const impact = Number(p.impact) || 0
+    V.sink += 16 + Math.min(14, impact / 40)
+    V.sqY -= 3.4
+    V.sqX += 1.8
+    sound.plop()
+    return
+  }
+  if (phase === 'rest') {
+    flying = false
+    throwTilt = 0
+  }
+})
+
 // 这些情况下鼠标肯定已经不在角色身上了，立刻收尾，绝不等 mouseup
 window.addEventListener('blur', () => { if (dragging) finishDrag(true) })
 window.addEventListener('pointercancel', () => finishDrag(true))
@@ -3620,7 +3687,15 @@ function scheduleIdleAction() {
 // 自检期间用 cursorLocked 把通道关上。
 window.pet.onCursor((p) => {
   if (cursorLocked) return
-  if (p && isFinite(p.x) && isFinite(p.y)) cursorPt = p
+  if (!p || !isFinite(p.x) || !isFinite(p.y)) return
+  cursorPt = p
+  // 光标回到它身上的「复活」通道。
+  // 窗口一旦变成穿透，就再也收不到自己的 mousemove（forward 在这个 Electron 版本
+  // 里实测不生效），只能靠主进程每 90ms 广播的全局光标把穿透收回来 ——
+  // 少了这一句，穿透一次就永远点不动它了。
+  if (lastIgnore === true && !dragging && !pressing) {
+    syncHitTest({ clientX: p.x - (window.screenX || 0), clientY: p.y - (window.screenY || 0) })
+  }
 })
 
 /**
@@ -4171,6 +4246,11 @@ window.__petSound = () => {
 window.__petBubbles = (n) => { spawnBubbles(n || 5); return bubbles.children.length }
 window.__petUnit = () => (lastSnapshot && lastSnapshot.unit) || 'cny'
 window.__petDragState = () => ({ pressing: pressing, dragging: dragging })
+// 抛掷：自检要能看见「现在是在飞、还是摊在地上」，以及倾斜角
+window.__petThrow = () => ({
+  flying, splat: Math.max(0, splatUntil - Date.now()), tilt: Math.round(throwTilt * 10) / 10,
+  clip: throwClip()
+})
 // 皮套相关：自检要确认「换皮是真的换了图」，不是只改了个名字
 window.__petSkin = () => ({
   id: skinMeta && skinMeta.id,

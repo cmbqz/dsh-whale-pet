@@ -1556,6 +1556,12 @@ function createWindow() {
           focusExisting,
           relayoutNow,
           crashInfo: () => ({ rebuilds: rebuildCount, crashes: crashTimes.length }),
+          // 抛掷物理：自检得能读到「这一下飞了多远、落地没落地」
+          throwInfo: () => (throwInfo ? { ...throwInfo } : null),
+          throwNow: (vx, vy) => { startThrow({ vx, vy }); return true },
+          // 第二只：自检要能投喂点击、也要知道它此刻是不是吃鼠标
+          miniWindow: () => miniWin,
+          miniIgnore: () => miniIgnore,
           // 菜单结构要能断言：菜单是做减法的地方，改坏了不会报错、只会难用，
           // 所以让它变成可测的（一级几项、有没有那三组、二级有没有膨胀）
           trayMenu: () => buildTrayMenu(),
@@ -1647,6 +1653,12 @@ function createWindow() {
     if (lastCursor && c.x === lastCursor.x && c.y === lastCursor.y) return
     lastCursor = c
     try { win.webContents.send('pet:cursor', { x: c.x, y: c.y }) } catch { /* 窗口正在销毁 */ }
+    // 第二只也要知道光标在哪：它靠这个判断「光标是不是压在我身上」。
+    // 不能指望 setIgnoreMouseEvents(forward) —— 实测这个 Electron 版本里穿透时
+    // 转发过来的 mousemove 一条都收不到（探针窗口复现），只能走 IPC 广播。
+    if (miniWin && !miniWin.isDestroyed()) {
+      try { miniWin.webContents.send('pet:cursor', { x: c.x, y: c.y }) } catch { /* 忽略 */ }
+    }
   }, 90)
 
   if (process.env.PET_SHOT) {
@@ -1756,6 +1768,8 @@ function createWindow() {
  */
 let miniWin = null
 let miniFollowTimer = null
+let miniIgnore = true        // 第二只此刻是不是整块穿透（压到它身上时才变成 false）
+let miniHoldUntil = 0        // 你正在摸它：这段时间先别跟着主宠移窗口，免得摸到一半跑了
 
 /** 贴在主宠左后方，且不出屏幕 */
 function miniBounds() {
@@ -1800,8 +1814,12 @@ function openMini() {
     }
   })
   miniWin.setAlwaysOnTop(config.alwaysOnTop, 'screen-saver')
-  // 它只是跟着，不抢你的点击：整块窗口鼠标穿透
-  miniWin.setIgnoreMouseEvents(true)
+  // 默认整块鼠标穿透（第二只绝不能挡住你点桌面）。
+  // 「光标压没压在它身上」由主进程广播的全局光标判断（见下面 pet:cursor 那段）：
+  // setIgnoreMouseEvents 的 forward 在这个 Electron 版本里实测收不到 mousemove
+  // （用同款探针窗口复现过：穿透之后一条转发事件都没有），不能指望它。
+  miniWin.setIgnoreMouseEvents(true, { forward: true })
+  miniIgnore = true
   miniWin.loadFile(path.join(__dirname, 'renderer', 'mini.html'),
     { query: { skin: config.skin || 'whale-maid' } })
   miniWin.webContents.once('did-finish-load', () => {
@@ -1832,6 +1850,7 @@ function openMini() {
   // 主宠走动 / 拖拽 / 换大小都是在挪窗口，跟着它的 bounds 走最省事，
   // 也不用在走动那条热路径里插一句「顺便搬一下第二只」。
   miniFollowTimer = setInterval(() => {
+    if (Date.now() < miniHoldUntil) return     // 正在被你摸，别挪
     const p = miniBounds()
     if (!p) return
     const cur = miniWin.getBounds()
@@ -1843,6 +1862,8 @@ function openMini() {
 
 function closeMini() {
   if (miniFollowTimer) { clearInterval(miniFollowTimer); miniFollowTimer = null }
+  miniIgnore = true
+  miniHoldUntil = 0
   if (miniWin && !miniWin.isDestroyed()) {
     try { miniWin.close() } catch { /* 忽略 */ }
   }
@@ -1854,6 +1875,26 @@ ipcMain.handle('mini:set', (_e, on) => {
   updateConfig({ mini: want })
   if (want) openMini(); else closeMini()
   return { ok: true, mini: want, windows: miniWin && !miniWin.isDestroyed() }
+})
+
+/**
+ * 第二只的鼠标闸。只有「光标真的压在它身上」才关穿透，其余一律穿透。
+ * 关穿透时不能带 forward —— 那是 ignore=true 才有的选项。
+ */
+ipcMain.on('mini:ignore', (_e, ignore) => {
+  if (!miniWin || miniWin.isDestroyed()) return
+  const want = !!ignore
+  if (want === miniIgnore) return
+  miniIgnore = want
+  try {
+    if (want) miniWin.setIgnoreMouseEvents(true, { forward: true })
+    else miniWin.setIgnoreMouseEvents(false)
+  } catch { /* 窗口刚好在关：忽略 */ }
+})
+
+/** 你按住它的时候先别跟位；松手后再等 600ms，给点击/松手留出余量 */
+ipcMain.on('mini:hold', (_e, on) => {
+  miniHoldUntil = on ? Date.now() + 60000 : Date.now() + 600
 })
 
 ipcMain.on('mirror:push', (_e, s) => {
@@ -1943,6 +1984,10 @@ ipcMain.on('ui:show-menu', () => {
 let dragTimer = null
 let dragOffset = null
 let dragLastBeat = 0
+// 拖拽轨迹：抛掷速度就靠它算。
+// 为什么不读渲染层报的 screenX：那只在窗口内有效、事件还可能被合成；
+// 主进程每 16ms 亲手问一次真实光标，才是「你手甩得多快」。
+let dragTrail = []
 
 /** 把窗口夹在显示器工作区内：至少留 35% 可见，防止「拖丢了」 */
 function clampToScreen(x, y) {
@@ -1962,15 +2007,28 @@ function clampToScreen(x, y) {
 }
 
 /** 结束拖拽：不传 cancel 就是用户正常松手 */
-function endDrag(cancel) {
+function endDrag(cancel, vel) {
   const wasDragging = !!dragOffset
   if (dragTimer) { clearInterval(dragTimer); dragTimer = null }
   dragOffset = null
+  dragTrail = []
   if (!win || win.isDestroyed()) return
 
   const b = win.getBounds()
   let ax = b.x + b.width      // 记住右下角，切换两档尺寸时位置不会漂
   let ay = b.y + b.height
+
+  // 甩出去：松手那一下够快就真的扔出去（抛物线 + 撞墙反弹 + 落地滑停）。
+  // 这里必须直接 return —— 贴边吸附会把刚攒起来的速度吃掉，
+  // 表现就是「甩了它一下，它却规规矩矩贴到边上」。
+  const v = cancel ? null : throwVelocity(vel)
+  if (v) {
+    config.ax = ax
+    config.ay = ay
+    saveConfig()
+    startThrow(v)
+    return
+  }
 
   // 贴边吸附：松手时离屏幕边缘够近就吸过去，省得每次都要对准
   const display = screen.getDisplayNearestPoint({ x: Math.round(ax - 1), y: Math.round(ay - 1) })
@@ -2014,12 +2072,16 @@ ipcMain.on('drag:start', () => {
   const [wx, wy] = win.getPosition()
   dragOffset = { dx: cursor.x - wx, dy: cursor.y - wy }
   dragLastBeat = Date.now()
+  dragTrail = [{ t: Date.now(), x: cursor.x, y: cursor.y }]
+  if (throwTimer) endThrow('drag')        // 正在飞就被你重新拎起来：立刻停，别抢窗口
   if (walkTimer) walkStop(false)          // 拎起来就别自己走了
   if (dragTimer) clearInterval(dragTimer)
   dragTimer = setInterval(() => {
     if (!win || win.isDestroyed() || !dragOffset) return
     if (Date.now() - dragLastBeat > 900) { endDrag(true); return }   // ② 兜底收尾
     const c = screen.getCursorScreenPoint()
+    dragTrail.push({ t: Date.now(), x: c.x, y: c.y })
+    if (dragTrail.length > 10) dragTrail.shift()
     const pos = clampToScreen(c.x - dragOffset.dx, c.y - dragOffset.dy)  // ③ 不许拖出屏幕
     win.setPosition(pos.x, pos.y)
   }, 16)
@@ -2028,7 +2090,168 @@ ipcMain.on('drag:start', () => {
 // 渲染层的心跳：只要还在拖，每来一次事件就续命
 ipcMain.on('drag:beat', () => { if (dragOffset) dragLastBeat = Date.now() })
 
-ipcMain.on('drag:end', () => endDrag(false))
+ipcMain.on('drag:end', (_e, p) => endDrag(false, p))
+
+// ── 抛掷：松手快就是真的「扔出去」──────────────────────────
+/**
+ * 一个只会在桌面上走的小人，你拎着它甩一下、松手，它却原地放下 —— 那一下就露馅了。
+ * 所以这里补一条最简单的物理：抛物线 + 撞墙反弹 + 落地滑停。
+ *
+ * 三条取舍：
+ *   ① 只做二维刚体，不做旋转的角动量 —— 窗口一转，里面的透明边就会露出直角，
+ *      在桌面上会看到一块方形阴影。翻转交给渲染层画（俯视帧 + 倾斜），窗口不转。
+ *   ② 一律以「窗口底边 = 脚底」当地面，所以落地的判定和工作区底边对齐，
+ *      不会掉到任务栏底下，也不会半悬在空中。
+ *   ③ 最多飞 6 秒、落地后横向速度低于 40px/s 就收尾 —— 失控的动画比没有更糟。
+ */
+const THROW_G = 3400          // 重力（px/s²）：比现实重一点，小体型看着才对
+const THROW_MIN_SPEED = 900   // 手甩到 900px/s 以上才算「扔」，否则老实放下
+let throwTimer = null
+let throwInfo = null          // 自检要能读到「刚才那一下飞到哪了」
+
+/** 松手速度：优先用渲染层报的（可被自检注入），否则用主进程自己量的真实光标 */
+function throwVelocity(vel) {
+  let vx = 0, vy = 0
+  if (vel && isFinite(vel.vx) && isFinite(vel.vy) && (Math.abs(vel.vx) + Math.abs(vel.vy)) > 0) {
+    vx = Number(vel.vx)
+    vy = Number(vel.vy)
+  } else {
+    const now = Date.now()
+    const recent = dragTrail.filter((p) => now - p.t <= 140)
+    if (recent.length >= 2) {
+      const a = recent[0]
+      const z = recent[recent.length - 1]
+      const dt = (z.t - a.t) / 1000
+      if (dt >= 0.02) {
+        vx = (z.x - a.x) / dt
+        vy = (z.y - a.y) / dt
+      }
+    }
+  }
+  const speed = Math.hypot(vx, vy)
+  if (!isFinite(speed) || speed < THROW_MIN_SPEED) return null
+  // 上限：甩得再猛也不许一帧飞出三屏（窗口会瞬移，看着像丢了）
+  const cap = 3000
+  const k = speed > cap ? cap / speed : 1
+  return { vx: vx * k, vy: vy * k }
+}
+
+function startThrow(v) {
+  if (!win || win.isDestroyed()) return
+  const b = win.getBounds()
+  const d = screen.getDisplayNearestPoint({
+    x: b.x + Math.round(b.width / 2), y: b.y + Math.round(b.height / 2)
+  })
+  const wa = d.workArea
+  const w = b.width, h = b.height
+  const floorY = wa.y + wa.height - h
+  if (walkTimer) walkStop(false)
+
+  let x = b.x, y = Math.min(b.y, floorY)
+  let vx = v.vx, vy = v.vy
+  let last = Date.now()
+  const t0 = last
+  let landed = false, bounced = 0
+  throwInfo = {
+    flying: true, at: t0, from: { x: b.x, y: b.y }, to: null,
+    peakY: y, bounces: 0, v0: { vx: Math.round(vx), vy: Math.round(vy) }, done: false
+  }
+  const notify = (phase, extra) => {
+    try { win.webContents.send('pet:thrown', { phase, ...(extra || {}) }) } catch { /* 忽略 */ }
+  }
+  notify('fly', { vx, vy })
+
+  if (throwTimer) clearInterval(throwTimer)
+  throwTimer = setInterval(() => {
+    if (!win || win.isDestroyed()) { endThrow('gone'); return }
+    // 面板忽然展开 / 窗口被藏起来：先停，别在半空改尺寸
+    if (expanded) { endThrow('expanded'); return }
+    const now = Date.now()
+    const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000))
+    last = now
+
+    vy += THROW_G * dt
+    x += vx * dt
+    y += vy * dt
+
+    // 左右墙：弹回来，横向速度按 0.55 衰减
+    if (x < wa.x) { x = wa.x; vx = Math.abs(vx) * 0.55; bounced++ }
+    if (x + w > wa.x + wa.width) { x = wa.x + wa.width - w; vx = -Math.abs(vx) * 0.55; bounced++ }
+    // 天花板（贴着屏幕顶飞出去）：顶一下就落回来
+    if (y < wa.y) { y = wa.y; vy = Math.abs(vy) * 0.35 }
+
+    // 地面：每帧按「当前窗口高度」重算。窗口高度偶尔会被面板对账改掉几像素，
+    // 用起飞那一刻的高度一路算到底，落地就会比工作区底边多沉十几像素（脚被切掉）。
+    const floorNow = wa.y + wa.height - (win.getBounds().height || h)
+    if (y >= floorNow) {
+      y = floorNow
+      if (vy > 320) {
+        vy = -vy * 0.34
+        bounced++
+        if (throwInfo) throwInfo.bounces = bounced
+        notify('hit', { bounces: bounced, impact: Math.round(Math.abs(vy)) })
+      } else {
+        vy = 0
+        if (!landed) { landed = true; throwInfo && (throwInfo.bounces = bounced); notify('hit', { bounces: bounced, impact: 0 }) }
+      }
+      vx *= landed ? Math.exp(-5.2 * dt) : 0.74
+    }
+    if (throwInfo && y < throwInfo.peakY) throwInfo.peakY = Math.round(y)
+
+    win.setPosition(Math.round(x), Math.round(y))
+
+    if (landed && Math.abs(vx) < 40) { endThrow('settled'); return }
+    if (now - t0 > 6000) { endThrow('timeout'); return }
+  }, 16)
+}
+
+/** 菜单/自检用的「替我扔一下」：不用真的去甩鼠标，也能看它飞 */
+function throwFun() {
+  if (!win || win.isDestroyed() || expanded) return false
+  if (throwTimer) return false
+  const dir = Math.random() < 0.5 ? -1 : 1
+  startThrow({ vx: dir * (900 + Math.random() * 700), vy: -(650 + Math.random() * 350) })
+  return true
+}
+ipcMain.on('pet:throw', (_e, p) => {
+  const v = p && typeof p === 'object' ? p : null
+  if (v && isFinite(v.vx) && isFinite(v.vy)) startThrow({ vx: Number(v.vx), vy: Number(v.vy) })
+  else throwFun()
+})
+
+/** 收尾：存锚点、通知渲染层换回站姿。reason 只用于排查（自检也读它） */
+function endThrow(reason) {
+  const was = !!throwTimer
+  if (throwTimer) { clearInterval(throwTimer); throwTimer = null }
+  if (!win || win.isDestroyed()) return
+  if (throwInfo) {
+    throwInfo.flying = false
+    throwInfo.done = true
+    throwInfo.reason = reason
+    throwInfo.to = win.getPosition()
+    throwInfo.ms = Date.now() - throwInfo.at
+  }
+  if (!was) return
+  // 落地/滑停之后的位置就是它以后该待的地方，别让下次启动跳回旧锚点
+  try {
+    // 最后再夹一次：不管飞行途中高度有没有被改过，收尾时都必须完整落在工作区里。
+    // 少了这一句，「飞完沉到任务栏底下、脚被切掉」这种问题只会在某些缩放比例下出现。
+    const nb = win.getBounds()
+    const nd = screen.getDisplayNearestPoint({
+      x: nb.x + Math.round(nb.width / 2), y: nb.y + Math.round(nb.height / 2)
+    })
+    const nwa = nd.workArea
+    const fx = Math.max(nwa.x, Math.min(nwa.x + nwa.width - nb.width, nb.x))
+    const fy = Math.max(nwa.y, Math.min(nwa.y + nwa.height - nb.height, nb.y))
+    if (fx !== nb.x || fy !== nb.y) win.setPosition(fx, fy)
+    const b = win.getBounds()
+    config.ax = b.x + b.width
+    config.ay = b.y + b.height
+    saveConfig()
+    win.webContents.send('pet:thrown', { phase: 'rest', reason })
+  } catch { /* 忽略 */ }
+}
+
 
 // ── 走动：真的把窗口沿桌面底部挪过去 ──────────────────────
 /**
@@ -2065,6 +2288,11 @@ function walkStop(persist, edge, dir) {
 
 function walkStart(dir, ms) {
   if (!win || win.isDestroyed()) return
+  // 还在半空飞着：这次走动不执行，照样回一句 walk-end（理由同下面面板那条）
+  if (throwTimer) {
+    try { win.webContents.send('pet:walk-end', { edge: false, rejected: true }) } catch { /* 忽略 */ }
+    return
+  }
   // 面板开着：这次走动不执行，但必须明确回一句 walk-end。
   // 以前这里是静默 return，渲染层已经把 walking 置成 true 却永远等不到通知，
   // 于是窗口不动、人一直挂在侧身走路帧上 —— 就是「老是侧着身僵在那儿」那个现象。
@@ -2489,6 +2717,7 @@ function buildQuickMenu() {
       { label: '睡一会儿', click: () => send('ui:do', 'sleep') },
       { label: '站起来', click: () => send('ui:do', 'stand') },
       { label: '背过身去', click: () => send('ui:do', 'back') },
+      { label: '抛一下（看它飞）', click: () => { if (!throwFun()) send('ui:say-once', { text: '现在扔不了它（面板开着或者它已经在飞了）' }) } },
       { type: 'separator' },
       { label: '换皮套…', click: () => { send('ui:open-panel'); setTimeout(() => send('ui:open-skins'), 600) } }
     ] },
@@ -2498,7 +2727,7 @@ function buildQuickMenu() {
     { label: '动静程度（当前 ' + temperLabel() + '）', submenu: temperSubmenu() },
     { label: focusMenuLabel(), submenu: focusSubmenu() },
     // 多宠物同屏：第二只只会跟着做，不会自己乱跑
-    { label: '再来一只（跟着它做）', type: 'checkbox', checked: !!config.mini, click: (item) => {
+    { label: '再来一只（跟着做，也能摸）', type: 'checkbox', checked: !!config.mini, click: (item) => {
       updateConfig({ mini: item.checked })
       if (item.checked) openMini(); else closeMini()
     } },
@@ -2530,6 +2759,8 @@ function showHelp() {
       '按住脚 0.4 秒：戳脚，最痒',
       '按住身体 0.9 秒：趴下 / 起来',
       '拖动：拎着走，悬空超过 1 秒会挣扎、会抱怨',
+      '用力甩一下再松手：真的把它扔出去（会飞、会撞墙弹、会滑一段）',
+      '第二只（再来一只）：也能单独摸 —— 摸头冒爱心、点一下跳、连点两下转圈',
       'Ctrl + 滚轮（在角色上）：直接缩放',
       '右键角色：快捷菜单（让它做什么、常用动作、动静程度、大小、走动）',
       '托盘右键：分成「外观 / 行为 / 智能」三组，推理档位、提醒阈值、音效都在里面',
@@ -2571,7 +2802,7 @@ function buildTrayMenu() {
       { label: '角色大小（当前 ' + Math.round(scaleFactor() * 100) + '%）', submenu: sizeSubmenu() },
       { label: '换个样子…', click: () => { if (win && !win.isDestroyed()) { win.show(); win.webContents.send('ui:open-panel'); setTimeout(() => { if (win && !win.isDestroyed()) win.webContents.send('ui:open-skins') }, 600) } } },
       {
-        label: '再来一只（跟着它做）',
+        label: '再来一只（跟着做，也能摸）',
         type: 'checkbox',
         checked: !!config.mini,
         click: (item) => {

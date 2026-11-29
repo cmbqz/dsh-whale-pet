@@ -441,6 +441,77 @@ module.exports = async function runSelfTest(win, ctx) {
     await exec(`window.pet.dragEnd()`)
     await wait(200)
 
+    // ── 11b'. 抛掷：甩得够快就真的扔出去（抛物线 → 落地 → 自己停）──
+    // 先摆到屏幕右下角，左右都有地方飞，断言才不会受「贴着屏幕边」影响
+    {
+      const dT = screen.getDisplayNearestPoint({ x: win.getBounds().x + 40, y: win.getBounds().y + 40 })
+      const waT = dT.workArea
+      await exec(`window.pet.setConfig({ ax: ${waT.x + waT.width}, ay: ${waT.y + waT.height} })`)
+      await wait(700)
+
+      // ① 轻轻放下（速度不到阈值）→ 不许飞
+      const beforeThrow = ctx.env.throwInfo()
+      await exec(`window.pet.dragEnd({ vx: 120, vy: 60 })`)
+      await wait(400)
+      const afterGentle = ctx.env.throwInfo()
+      const sameThrow = (beforeThrow && beforeThrow.at) === (afterGentle && afterGentle.at)
+      push('轻轻松手不会被扔出去（只有甩才有）', sameThrow,
+        '松手前 at=' + (beforeThrow && beforeThrow.at) + ' 松手后 at=' + (afterGentle && afterGentle.at))
+
+      // ② 甩一下 → 窗口真的被扔出去
+      const bFly0 = win.getBounds()
+      await exec(`window.pet.dragEnd({ vx: 1900, vy: -1100 })`)
+      await wait(140)
+      const flyInfo = ctx.env.throwInfo()
+      const bFly1 = win.getBounds()
+      const moved = Math.abs(bFly1.x - bFly0.x) + Math.abs(bFly1.y - bFly0.y)
+      push('甩一下会真的把它扔出去（窗口跟着抛物线走）',
+        !!flyInfo && flyInfo.flying === true && moved > 12,
+        '起飞=' + (flyInfo && flyInfo.flying) + ' 初速=' + JSON.stringify(flyInfo && flyInfo.v0) + ' 位移=' + moved)
+
+      // ③ 最后落回屏幕底边，并且自己停下来
+      let rest = null
+      for (let i = 0; i < 45; i++) {
+        rest = ctx.env.throwInfo()
+        if (rest && rest.done) break
+        await wait(150)
+      }
+      const bLand = win.getBounds()
+      const floorY = waT.y + waT.height - bLand.height
+      push('扔出去之后会落到屏幕底边（不悬空、不掉到任务栏下面）',
+        !!rest && rest.done === true && Math.abs(bLand.y - floorY) <= 8,
+        '落地 y=' + bLand.y + ' 期望=' + floorY + ' 理由=' + (rest && rest.reason))
+      push('飞完会自己停住（不会一直滑下去）',
+        !!rest && rest.done === true && rest.ms < 6800 && rest.bounces >= 0,
+        '用时=' + (rest && rest.ms) + 'ms 弹跳=' + (rest && rest.bounces) + ' 次')
+
+      // ④ 渲染层：飞的时候挂悬空帧，砸地后摊一下，然后自己爬起来
+      await exec(`window.pet.throwPet({ vx: 1500, vy: -700 })`)
+      let sawFly = false, sawSplat = false
+      for (let i = 0; i < 60; i++) {
+        const st = await exec(`window.__petThrow()`)
+        if (st && st.flying) sawFly = true
+        if (st && st.splat > 0 && st.clip === 'prone') sawSplat = true
+        if (sawFly && sawSplat) break
+        await wait(60)
+      }
+      push('飞在空中会换悬空帧', sawFly === true, '看到 flying=' + sawFly)
+      push('砸到地上会摊成俯视/趴姿再爬起来', sawSplat === true, '看到摊平帧=' + sawSplat)
+      // 摊完必须收起来。断言的是「不再被抛掷锁住」（splat 归零、flying 归零），
+      // 不是「一定是站姿」—— 摔完它自己想趴一会儿是它的自由，测那个只会时红时绿。
+      let released = false
+      for (let i = 0; i < 30; i++) {
+        await wait(150)
+        const st = await exec(`window.__petThrow()`)
+        if (st && st.splat === 0 && !st.flying) { released = true; break }
+      }
+      await wait(200)
+      const clipAfter = (await exec(`window.__petSkin()`)).clip
+      push('摊完会自己收起来（不会一直摊在地上不动）', released === true,
+        '收起来=' + released + ' 之后的帧=' + clipAfter)
+    }
+
+
     // ── 11c. WorkBuddy 档位：显示积分，不冒充 DeepSeek 余额 ──
     // 切档是 IPC + 重渲染，写死等 900ms 在忙机器上会读到旧值（曾经整片变红）。
     // 统一改成「轮询到标签真的变了为止」，最多等 4 秒。
@@ -575,7 +646,15 @@ module.exports = async function runSelfTest(win, ctx) {
     }
     // 用「当前收起的实际窗口」当基准，而不是写死 262：
     // 面板/舞台宽、DPI、最小宽度都可能让绝对值偏移，比例才是这条测试真正要守的东西
-    const b0 = await waitBounds(expCollapsedW, expCollapsedH, 2500)
+    // 但基准本身必须是**真的收起态**：量的时候要是正好撞上一条台词气泡/收起动画，
+    // 会拿 268 这种中间值当基准，后面「放大到 357」「缩回 268」两条就一起红
+    // （日志里就是 318 期望 357、236 应回到 268 —— 两条错的比例一模一样）。
+    let b0 = await waitBounds(expCollapsedW, expCollapsedH, 2500)
+    if (!near(b0.width, expCollapsedW) || !near(b0.height, expCollapsedH)) {
+      await exec(`window.__petClose && window.__petClose()`)
+      await wait(900)
+      b0 = await waitBounds(expCollapsedW, expCollapsedH, 6000)
+    }
     await exec(`window.pet.setConfig({ scale: 1.2 })`)
     await wait(900)
     // b0 是按当前 scale 量到的，换算到 1.2 要除以 scale，不能直接乘 1.2
@@ -762,6 +841,11 @@ module.exports = async function runSelfTest(win, ctx) {
       '语言 ' + langs.all.join('/') + (langs.miss.length ? ' 缺 ' + langs.miss.join(',') : ' 无缺口'))
 
     // 抓手会积攒烦躁：摸得越急涨得越快，这是「会烦人」的基础
+    // 先钉成站姿：这条用例按部位判定，它要是正好在爬/趴，同一个坐标就落到「身体」上，
+    // 抓多少次都只算「按住身体」—— 那测的就不是抓手了，会随机变红。
+    await exec(`window.__petSetState('stand')`)
+    await wait(280)
+    const moodBeforeGrab = await exec(`window.__petMood()`)
     const moodTest = await exec(`(async () => {
       const before = window.__petMood()
       const w = document.getElementById('whaleWrap')
@@ -779,6 +863,12 @@ module.exports = async function runSelfTest(win, ctx) {
     })()`)
     push('抓手太多次会积攒烦躁', moodTest.after > moodTest.before + 3,
       'annoy ' + moodTest.before.toFixed(1) + ' → ' + moodTest.after.toFixed(1) + ' 心情=' + moodTest.mood)
+    // 这条会把烦躁顶到「烦」档，后面还有看心情的用例（疲惫时的专属动作）——
+    // 用完还原，否则它会被这一条带着走：上一版就是这样时红时绿。
+    if (moodBeforeGrab) {
+      await exec(`window.__petMoodSet({ pet: ${moodBeforeGrab.pet}, annoy: ${moodBeforeGrab.annoy}, bore: ${moodBeforeGrab.bore} })`)
+      await wait(200)
+    }
 
     // ── 13''. 朝左走路 / 悬空帧 / 情绪存档 ─────────────────
     const moodOrig = await exec(`window.__petMood()`)
@@ -1568,6 +1658,45 @@ module.exports = async function runSelfTest(win, ctx) {
     }
     await exec(`window.__petSetState('stand'); window.__petQuiet(false)`)
     push('主宠趴下，第二只跟着趴（不是各干各的）', miniClip === 'prone', '第二只 clip=' + miniClip)
+
+    // ── 23b. 第二只也能单独摸 ────────────────────────────
+    // 它默认整块穿透（不能挡你点桌面），只有光标真的压在像素上才关掉穿透。
+    if (minis.length) {
+      const mjs = (code) => minis[0].webContents.executeJavaScript(code)
+        .catch((e) => ({ err: String((e && e.message) || e) }))
+
+      const ms0 = await mjs(`window.__miniState()`)
+      push('第二只画好了，而且默认是穿透的（不挡桌面）',
+        ms0 && ms0.box && ms0.box.w > 40 && ms0.ignoring === true,
+        'box=' + JSON.stringify(ms0 && ms0.box) + ' ignoring=' + (ms0 && ms0.ignoring))
+
+      const poke = await mjs(`window.__miniPoke('head')`)
+      await wait(180)
+      const ms1 = await mjs(`window.__miniState()`)
+      push('光标压到第二只身上时会关掉穿透（摸得到，不是块画）',
+        poke && poke.over === true && ms1 && ms1.ignoring === false,
+        '命中=' + (poke && poke.over) + ' 关穿透后 ignoring=' + (ms1 && ms1.ignoring))
+
+      const mainClipBefore = (await exec(`window.__petSkin()`)).clip
+      await mjs(`window.__miniPress(650)`)
+      // 爱心会自己飘散，所以「按完立刻读」，别等半秒再读成 0
+      await wait(120)
+      const ms2 = await mjs(`window.__miniState()`)
+      push('摸第二只的头有反应（冒爱心 + 说一句话）',
+        ms2 && ms2.pats >= 1 && ms2.hearts > 0 && !!ms2.say,
+        '摸到=' + (ms2 && ms2.pats) + ' 次 爱心=' + (ms2 && ms2.hearts) + ' 台词=' + (ms2 && ms2.say))
+      const mainClipAfter = (await exec(`window.__petSkin()`)).clip
+      push('摸第二只不会顺手把主宠的姿势也改掉',
+        mainClipBefore === mainClipAfter,
+        '主宠 clip ' + mainClipBefore + ' → ' + mainClipAfter)
+
+      // 移开光标 → 必须回到穿透，否则桌面上会留一块看不见的挡板
+      await mjs(`document.getElementById('mini').dispatchEvent(
+        new MouseEvent('mousemove', { clientX: 1, clientY: 1, bubbles: true }))`)
+      await wait(260)
+      push('鼠标离开第二只之后又变回穿透（不会留隐形挡板）',
+        ctx.env.miniIgnore() === true, '主进程记的 ignoring=' + ctx.env.miniIgnore())
+    }
 
     await exec(`window.pet.miniSet(false)`)
     await wait(900)

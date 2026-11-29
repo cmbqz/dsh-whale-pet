@@ -22,9 +22,14 @@ contextBridge.exposeInMainWorld('pet', {
   setIgnoreMouse: (ignore) => ipcRenderer.send('window:set-ignore-mouse', ignore),
   setExpanded: (next) => ipcRenderer.send('window:set-expanded', next),
   dragStart: () => ipcRenderer.send('drag:start'),
-  dragEnd: () => ipcRenderer.send('drag:end'),
+  // 松手可以带速度：{vx, vy} 够快就真的把它扔出去（不传就用主进程自己量的）
+  dragEnd: (v) => ipcRenderer.send('drag:end', v),
   dragBeat: () => ipcRenderer.send('drag:beat'),
   onDragCancel: (cb) => ipcRenderer.on('pet:drag-cancel', () => cb()),
+  // 抛掷：fly（起飞）/ hit（触地）/ rest（滑停）
+  onThrown: (cb) => ipcRenderer.on('pet:thrown', (_e, p) => cb(p || {})),
+  // 菜单里的「抛一下」
+  throwPet: (v) => ipcRenderer.send('pet:throw', v),
   onCollapse: (cb) => ipcRenderer.on('ui:collapse', () => cb()),
   // 把面板实际高度报给主进程，窗口跟着长，气泡永远不被裁
   setPanelHeight: (h) => ipcRenderer.send('ui:panel-height', h),
@@ -42,6 +47,9 @@ contextBridge.exposeInMainWorld('pet', {
   mirrorPush: (s) => ipcRenderer.send('mirror:push', s),
   // 开关「跟随的那只」
   miniSet: (on) => ipcRenderer.invoke('mini:set', on),
+  // 第二只自己的鼠标闸：光标压在它身上时关掉穿透，才摸得到它
+  miniIgnore: (ignore) => ipcRenderer.send('mini:ignore', ignore),
+  miniHold: (on) => ipcRenderer.send('mini:hold', on),
   // 右键菜单直接指挥：walk / stretch / prone / sleep / stand
   onDo: (cb) => ipcRenderer.on('ui:do', (_e, what) => cb(what)),
   onOpenSkins: (cb) => ipcRenderer.on('ui:open-skins', () => cb()),
