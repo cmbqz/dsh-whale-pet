@@ -4148,6 +4148,26 @@ window.pet.onOpenChat(() => {
   openChat()
 })
 
+// 显示器变了 / 刚从休眠醒来。
+// 休眠时 rAF 是停的，醒来第一帧的 dt 会被钳到 50ms（不会一次跳好几个状态），
+// 但走姿和「上一次交互时间」还是旧的 —— 不收拾就会僵在侧身帧上。
+window.pet.onResume((p) => {
+  try {
+    if (walking) stopWalking(false)      // 主进程那边已经把走动的定时器停了
+    walkDeadline = 0
+    lastFrameT = performance.now()       // 帧时钟对齐，别拿休眠前的时间戳继续算
+    lastInteractAt = Date.now()          // 刚回来，别立刻判「你很久没理我」而背过身去
+    if (p && p.reason === 'resume' && cfg.say !== false && !bubbleOpen) {
+      showSpeech('回来了？我还在这儿', '')
+    }
+  } catch { /* 收拾失败也不能让帧循环停掉 */ }
+})
+
+window.pet.onSayOnce((p) => {
+  if (!p || !p.text) return
+  showSpeech(p.text, '')
+})
+
 window.pet.onData((data) => {
   lastSnapshot = data
   // 无论面板开没开都要刷：胶囊上的数字、单位（¥ / 积分）也得跟着变

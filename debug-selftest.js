@@ -14,7 +14,7 @@
 
 const fs = require('node:fs')
 const path = require('node:path')
-const { BrowserWindow } = require('electron')
+const { BrowserWindow, screen } = require('electron')
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -1560,6 +1560,69 @@ module.exports = async function runSelfTest(win, ctx) {
     const afterClose = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed()).length
     push('关掉之后第二只窗口不留残影', afterClose === 1 && miniOf().length === 0,
       '窗口数=' + afterClose + ' 残留=' + miniOf().length)
+
+    // ── 24. 稳定性四修 ───────────────────────────────────
+    // ① 单实例：不只看代码，真拉起第二个进程去抢锁，它必须抢不到
+    const probeFile = path.join(require('node:os').tmpdir(), 'pet-lock-probe-' + process.pid + '.txt')
+    try { fs.unlinkSync(probeFile) } catch { /* 本来就没有 */ }
+    const probe = require('node:child_process').spawn(process.execPath, ['.'], {
+      cwd: path.join(__dirname),
+      env: { ...process.env, PET_LOCK_PROBE: probeFile, PET_SELFTEST: '' },
+      stdio: 'ignore'
+    })
+    let probeSays = ''
+    for (let i = 0; i < 24; i++) {
+      await wait(400)
+      if (fs.existsSync(probeFile)) { probeSays = String(fs.readFileSync(probeFile, 'utf8')).trim(); break }
+    }
+    try { probe.kill() } catch { /* 已经自己退了 */ }
+    push('已经有桌宠在跑时，第二个实例真的拿不到锁（挡住「开出两只」）',
+      probeSays === 'blocked',
+      '第二个实例' + (probeSays === 'blocked' ? '被挡住' : (probeSays ? '竟然拿到了锁（' + probeSays + '）' : '没回话（超时）')))
+
+    win.hide()
+    await wait(300)
+    const wasHidden = !win.isVisible()
+    ctx.env.focusExisting()
+    await wait(400)
+    push('再点一次图标：隐藏着的会自己回到屏幕上，不会「点了没反应」',
+      wasHidden && win.isVisible(), '先隐藏=' + wasHidden + ' → 之后可见=' + win.isVisible())
+
+    // ② 显示器变化：把锚点丢到没有屏幕的地方（模拟拔掉副屏），重排后必须落在真实工作区里
+    const cfgBeforeRelayout = await exec(`window.pet.getConfig()`)
+    await exec(`window.pet.setConfig({ ax: -30000, ay: -30000 })`)
+    await wait(200)
+    ctx.env.relayoutNow('selftest-metrics')
+    await wait(500)
+    const b2 = win.getBounds()
+    const inSomeWorkArea = screen.getAllDisplays().some((d) => {
+      const wa = d.workArea
+      const ox = Math.max(0, Math.min(b2.x + b2.width, wa.x + wa.width) - Math.max(b2.x, wa.x))
+      const oy = Math.max(0, Math.min(b2.y + b2.height, wa.y + wa.height) - Math.max(b2.y, wa.y))
+      return ox * oy > b2.width * b2.height * 0.5     // 至少一半面积落在某块屏上
+    })
+    const cfgAfter = await exec(`window.pet.getConfig()`)
+    push('拔掉副屏 / 改缩放后窗口不会留在已经没有的屏幕上',
+      inSomeWorkArea && cfgAfter.ax > -1000,
+      '位置=' + b2.x + ',' + b2.y + ' 在屏内=' + inSomeWorkArea + ' 锚点=' + cfgAfter.ax)
+    // 恢复原来的锚点，别把用户摆好的位置测没了
+    if (cfgBeforeRelayout && typeof cfgBeforeRelayout.ax === 'number') {
+      await exec(`window.pet.setConfig({ ax: ${cfgBeforeRelayout.ax}, ay: ${cfgBeforeRelayout.ay} })`)
+      ctx.env.relayoutNow('selftest-restore')
+      await wait(300)
+    }
+
+    // ③ 休眠唤醒：走姿要被收回（不然醒来就僵在侧身帧上，就是之前那个「老是侧着身」）
+    await exec(`window.__petQuiet(true); window.__petSetState('crawl'); window.__petWalkForce(6000)`)
+    await wait(320)
+    const walkBefore = await exec(`window.__petWalkState()`)
+    win.webContents.send('ui:resume', { reason: 'resume' })
+    await wait(600)
+    const walkAfter = await exec(`window.__petWalkState()`)
+    await exec(`window.__petQuiet(false); window.__petSetState('stand')`)
+    push('从休眠/锁屏回来时，走路状态被收回（不会僵在侧身帧上）',
+      walkBefore.walking === true && walkAfter.walking === false,
+      '唤醒前 walking=' + walkBefore.walking + ' 唤醒后 walking=' + walkAfter.walking)
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
   } finally {
@@ -1574,6 +1637,40 @@ module.exports = async function runSelfTest(win, ctx) {
     }
     // 顺利跑完就把回滚点删掉，别让下次启动白白改一遍配置
     try { fs.unlinkSync(path.join(ctx.app.getPath('userData'), 'selftest-rollback.json')) } catch { /* 本来就没有 */ }
+  }
+
+  // ── 25. 崩溃重建：放在最后，因为它会把页面整个重载一遍 ──────────
+  // 真把渲染进程打死，看它会不会自己 reload 回来。这条以前只往 crash.log 记一行，
+  // 人看到的是「一张静止的图卡在那儿」，只能手动重启。
+  try {
+    const rebuildInfoBefore = ctx.env.crashInfo()
+    const reloaded = new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), 12000)
+      win.webContents.once('did-finish-load', () => { clearTimeout(timer); resolve(true) })
+    })
+    let crashFired = true
+    try {
+      win.webContents.forcefullyCrashRenderer()
+    } catch (e) {
+      crashFired = false
+    }
+    const cameBack = crashFired ? await reloaded : false
+    let alive = false
+    if (cameBack) {
+      // reload 完到钩子注册好之间还有一小段，轮询而不是死等一个固定值
+      for (let i = 0; i < 20; i++) {
+        await wait(300)
+        alive = await exec(`!!(window.__petState && window.__petState().state)`).catch(() => false)
+        if (alive === true) break
+      }
+    }
+    const rebuildInfoAfter = ctx.env.crashInfo()
+    push('渲染进程崩了会自己爬起来（不用手动重启）',
+      crashFired && cameBack && alive === true && rebuildInfoAfter.rebuilds > rebuildInfoBefore.rebuilds,
+      '触发崩溃=' + crashFired + ' 重新加载=' + cameBack + ' 画面就绪=' + alive
+        + ' 重建次数=' + rebuildInfoBefore.rebuilds + '→' + rebuildInfoAfter.rebuilds)
+  } catch (err) {
+    push('渲染进程崩了会自己爬起来（不用手动重启）', false, '测试本身出错：' + String(err && err.message || err))
   }
 
   const total = results.length

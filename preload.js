@@ -33,6 +33,10 @@ contextBridge.exposeInMainWorld('pet', {
   showMenu: () => ipcRenderer.send('ui:show-menu'),
   onOpenPanel: (cb) => ipcRenderer.on('ui:open-panel', () => cb()),
   onOpenChat: (cb) => ipcRenderer.on('ui:open-chat', () => cb()),
+  // 显示器变了 / 刚从休眠醒来：主进程已经重排过窗口，渲染层要收回走姿、重置帧时钟
+  onResume: (cb) => ipcRenderer.on('ui:resume', (_e, p) => cb(p || {})),
+  // 又双击了一次图标（已经有一只了）：气泡上说一句，别让人以为是没反应
+  onSayOnce: (cb) => ipcRenderer.on('ui:say-once', (_e, p) => cb(p || {})),
   // 「跟随的那只」：主宠换姿势时推给第二个窗口（它自己不长脑子，只跟着做）
   onMirror: (cb) => ipcRenderer.on('mirror:state', (_e, s) => cb(s)),
   mirrorPush: (s) => ipcRenderer.send('mirror:push', s),

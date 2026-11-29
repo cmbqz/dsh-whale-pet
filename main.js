@@ -13,11 +13,21 @@
  *   4. 改 DSH 的配置文件前一定先备份，且提供一键还原（托盘菜单）。
  */
 
-const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, screen, dialog } = require('electron')
+const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, screen, dialog, powerMonitor } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
 const os = require('node:os')
 const { spawn } = require('node:child_process')
+
+// ── 单实例探针（只由自检拉起，不参与正常启动）────────────────
+// 自检要证明「已经有桌宠在跑时，第二个实例真的拿不到锁」，光看代码不算数。
+// 这个分支在其余一切之前：拿一次锁、把结果写给自检、立刻退出，全程不开窗口。
+if (process.env.PET_LOCK_PROBE) {
+  let got = false
+  try { got = app.requestSingleInstanceLock() } catch { got = false }
+  try { fs.writeFileSync(process.env.PET_LOCK_PROBE, got ? 'got' : 'blocked', 'utf8') } catch { /* 自检自己会超时 */ }
+  app.exit(0)
+}
 
 // ── 路径常量 ────────────────────────────────────────────────
 const HOME = os.homedir()
@@ -1507,7 +1517,7 @@ function createWindow() {
   win.on('closed', () => { win = null; trace('window-closed', '窗口被关闭（win=null）'); closeMini() })
   win.on('hide', () => trace('window-hide', '窗口被隐藏'))
   win.on('unresponsive', () => trace('window-unresponsive', '窗口无响应'))
-  win.webContents.on('render-process-gone', (_e, d) => trace('render-gone-detail', JSON.stringify(d)))
+  win.webContents.on('render-process-gone', (_e, d) => handleRendererGone(d))
 
   // 点到桌面其他地方 → 自动收起气泡（省得挂在屏幕上挡视线）
   // 自检期间关掉：跑测试的时候你在旁边点一下别的窗口，窗口一失焦面板就自己收起来，
@@ -1522,7 +1532,17 @@ function createWindow() {
   if (process.env.PET_SELFTEST) {
     win.webContents.once('did-finish-load', () => {
       const runSelfTest = require('./debug-selftest')
-      runSelfTest(win, { app, LEDGER_FILE, pricingState, peakSpendOf, beijingNow, isPeakAt }).catch((e) => {
+      runSelfTest(win, {
+        app, LEDGER_FILE, pricingState, peakSpendOf, beijingNow, isPeakAt,
+        // 稳定性四修的探针：单实例守卫 / 重排 / 崩溃重建的状态，自检要能读到
+        env: {
+          singleLockEnabled: SINGLE_LOCK_ENABLED,
+          singleLockHeld: singleLockOk,
+          focusExisting,
+          relayoutNow,
+          crashInfo: () => ({ rebuilds: rebuildCount, crashes: crashTimes.length })
+        }
+      }).catch((e) => {
         console.error('自检异常:', e)
         app.quit()
       })
@@ -1779,6 +1799,16 @@ function openMini() {
     }, 320)
   })
   miniWin.on('closed', () => { miniWin = null })
+  // 第二只是一块独立的渲染进程，崩了不能只留个透明黑块在那儿
+  miniWin.webContents.on('render-process-gone', (_e, d) => {
+    if (d && d.reason === 'clean-exit') return
+    trace('mini-gone', '第二只渲染进程挂了（' + (d && d.reason) + '），重开一个')
+    setTimeout(() => {
+      if (!config.mini) return
+      closeMini()
+      setTimeout(() => openMini(), 500)
+    }, 300)
+  })
   if (miniFollowTimer) clearInterval(miniFollowTimer)
   // 主宠走动 / 拖拽 / 换大小都是在挪窗口，跟着它的 bounds 走最省事，
   // 也不用在走动那条热路径里插一句「顺便搬一下第二只」。
@@ -2637,8 +2667,128 @@ function createTray() {
   } catch { /* 托盘失败不影响桌宠本体 */ }
 }
 
+// ── 单实例：双击两次图标不该开出两只 ────────────────────────
+// 两只同时跑，会各自读一遍账本、各自往同一个 config.json 里写 —— 缩放、皮套、
+// 常用动作会被另一只的旧值覆盖，表现就是「设置老是自己变回去」。
+// 自检模式不退出：自检进程可能跟用户正在跑的那只撞上，撞上了也要照常跑完。
+// 但要照常去「要一次锁」—— 拿到了才谈得上验证「第二个实例会被挡住」。
+const SINGLE_LOCK_ENABLED = !process.env.PET_SELFTEST
+let singleLockOk = true
+if (SINGLE_LOCK_ENABLED) {
+  singleLockOk = app.requestSingleInstanceLock()
+  if (!singleLockOk) {
+    trace('second-instance-quit', '已经有桌宠在跑，这次启动直接退出')
+    app.quit()
+  } else {
+    app.on('second-instance', () => focusExisting())
+  }
+} else {
+  // 自检：尽力拿锁（拿不到说明用户那只在跑，也算「已被挡住」），但绝不退出
+  try { singleLockOk = app.requestSingleInstanceLock() } catch { singleLockOk = false }
+  if (singleLockOk) app.on('second-instance', () => focusExisting())
+}
+
+/** 第二个实例来敲门：把已经在跑的那只叫到前面（用户会以为「点了没反应」） */
+function focusExisting() {
+  if (!win || win.isDestroyed()) return
+  if (!win.isVisible()) win.show()
+  try { win.setAlwaysOnTop(config.alwaysOnTop, 'screen-saver') } catch { /* 忽略 */ }
+  // 面板撑着的时候别顶掉它，只在不碍事的气泡里说一句
+  if (!expanded) {
+    try { win.webContents.send('ui:say-once', { text: '我已经在了，别开两只', ms: 2600 }) } catch { /* 忽略 */ }
+  }
+  trace('second-instance', '已有实例，已把窗口叫到前面')
+}
+
+// ── 显示器变化 / 休眠唤醒：把窗口重新摆回来 ────────────────────
+/**
+ * 拔掉副屏、改系统缩放、合盖再打开 —— 这三种情况 Electron 都不会替你重排窗口。
+ * 结果就是窗口落在「已经没有的显示器」上，人看不见它，只剩托盘能救。
+ * 统一走这一个入口：撤掉可能被挂起的走动定时器、重算锚点、重排、再通知渲染层。
+ */
+let relayoutTimer = null
+function scheduleRelayout(reason, delay) {
+  if (relayoutTimer) clearTimeout(relayoutTimer)
+  relayoutTimer = setTimeout(() => {
+    relayoutTimer = null
+    relayoutNow(reason)
+  }, typeof delay === 'number' ? delay : 260)   // 显示器变化会连发好几下，等一下再动
+}
+
+/** 这个点还落在某块屏幕的工作区里吗（拔掉显示器后它的坐标就悬空了） */
+function pointOnAnyDisplay(x, y) {
+  return screen.getAllDisplays().some((d) => {
+    const wa = d.workArea
+    return x > wa.x && x <= wa.x + wa.width && y > wa.y && y <= wa.y + wa.height
+  })
+}
+
+function relayoutNow(reason) {
+  if (!win || win.isDestroyed()) return
+  if (dragOffset) return                    // 你正拖着它，别跟你抢
+
+  // 走动用的是 setTimeout/setInterval：休眠时被系统挂起，醒来会一起补触发 → 先正经停掉
+  // （走 walkStop 而不是自己 clearInterval：它要负责通知渲染层把侧身帧换回来）
+  if (walkTimer) walkStop(false)
+
+  // 锚点悬空（在已经没有的那块屏上）→ 挪回主屏右下角
+  const def = defaultAnchor()
+  const ax = typeof config.ax === 'number' ? config.ax : def.ax
+  const ay = typeof config.ay === 'number' ? config.ay : def.ay
+  if (!pointOnAnyDisplay(ax, ay)) {
+    config.ax = def.ax
+    config.ay = def.ay
+    saveConfig()
+  }
+
+  applyBounds(expanded)
+
+  // 第二只按主宠重摆（显示器一变，它多半也落在屏外了）
+  if (miniWin && !miniWin.isDestroyed()) {
+    const p = miniBounds()
+    if (p) { try { miniWin.setPosition(p.x, p.y, false) } catch { /* 忽略 */ } }
+  }
+
+  // 告诉渲染层「环境换了」：收回走姿、重置帧时钟，免得醒过来先僵在原地
+  try { win.webContents.send('ui:resume', { reason }) } catch { /* 忽略 */ }
+  trace('relayout', reason)
+}
+
+// ── 渲染进程崩了要自己爬起来 ──────────────────────────────────
+// 以前只往 crash.log 写一行，人是看不到的 —— 屏幕上一张静止的图卡在那儿，
+// 只能手动重启。现在自动 reload，一分钟内连崩三次以上才放弃（多半是代码/环境问题）。
+const CRASH_WINDOW_MS = 60 * 1000
+const CRASH_MAX = 3
+let crashTimes = []
+let rebuildCount = 0
+
+function handleRendererGone(detail) {
+  const reason = (detail && detail.reason) || 'unknown'
+  trace('render-gone-detail', JSON.stringify(detail))
+  if (reason === 'clean-exit') return
+
+  const now = Date.now()
+  crashTimes = crashTimes.filter((t) => now - t < CRASH_WINDOW_MS)
+  crashTimes.push(now)
+  if (crashTimes.length > CRASH_MAX) {
+    trace('render-rebuild-giveup', '一分钟内崩了 ' + crashTimes.length + ' 次，不再自动重建')
+    return
+  }
+  rebuildCount++
+  trace('render-rebuild', '渲染进程挂了（' + reason + '），自动重建第 ' + rebuildCount + ' 次')
+  setTimeout(() => {
+    if (!win || win.isDestroyed()) return
+    try {
+      win.webContents.reload()
+    } catch (e) {
+      trace('render-rebuild-fail', (e && e.message) || String(e))
+    }
+  }, 400)
+}
+
 // ── 生命周期 ────────────────────────────────────────────────
 app.whenReady().then(() => {
+  if (SINGLE_LOCK_ENABLED && !singleLockOk) return   // 没抢到锁：另一个实例已经在跑了
   loadConfig()
   createWindow()
   createTray()
@@ -2651,7 +2801,27 @@ app.whenReady().then(() => {
     if (!win || win.isDestroyed()) return
     try { win.webContents.send('data:update', await getSnapshot()) } catch { /* 窗口可能正在关闭 */ }
   }, REFRESH_MS)
+
+  hookEnvironment()
 })
+
+/**
+ * 环境变化的三类监听。
+ * 只在 ready 之后挂 —— screen / powerMonitor 在 ready 之前拿到的是空壳。
+ */
+function hookEnvironment() {
+  // ① 显示器增删、缩放变化：窗口和锚点都要重算
+  screen.on('display-added', () => scheduleRelayout('display-added', 600))
+  screen.on('display-removed', () => scheduleRelayout('display-removed', 600))
+  screen.on('display-metrics-changed', () => scheduleRelayout('display-metrics', 600))
+
+  // ② 合盖再打开 / 锁屏解锁：定时器被挂起过，走姿和环境都得重置
+  powerMonitor.on('resume', () => scheduleRelayout('resume', 900))
+  powerMonitor.on('unlock-screen', () => scheduleRelayout('unlock', 900))
+
+  // ③ 开机自启那种「刚起来还没屏幕信息」的情况，起来后补一次
+  setTimeout(() => { if (win && !win.isDestroyed()) relayoutNow('startup-settle') }, 2200)
+}
 
 app.on('window-all-closed', () => {
   // 桌宠靠托盘活着：窗口只是隐藏，不退出应用
