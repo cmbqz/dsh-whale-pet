@@ -52,6 +52,8 @@ contextBridge.exposeInMainWorld('pet', {
   onWalkEnd: (cb) => ipcRenderer.on('pet:walk-end', (_e, info) => cb(info)),
   // 全局光标位置（90ms 一次）：用来转身看着你
   onCursor: (cb) => ipcRenderer.on('pet:cursor', (_e, p) => cb(p)),
+  // 键鼠静默秒数（5 秒一次）：用来判断「你还在不在电脑前」
+  onIdle: (cb) => ipcRenderer.on('pet:idle', (_e, p) => cb(p)),
 
   // 皮套：列表 / 加载帧图 / 切换 / 打开目录 / 导入一张图
   skinList: () => ipcRenderer.invoke('skin:list'),

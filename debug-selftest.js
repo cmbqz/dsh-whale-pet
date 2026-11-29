@@ -89,6 +89,11 @@ module.exports = async function runSelfTest(win, ctx) {
     }
     await wait(300)
 
+    // 键鼠静默通道一开始就关掉：跑自检的人一动鼠标，「你还在」就会变，
+    // 「谷时不上班」「常用动作优先级」这些老断言会被真实键鼠搅成时红时绿。
+    // 第 25 组要测它时才用 __petSysIdle 显式注入。
+    await exec(`window.__petIdleLock && window.__petIdleLock(true)`)
+
     const cfg0 = await exec(`window.pet.getConfig()`)
     const scale = (typeof cfg0.scale === 'number' && cfg0.scale >= 0.6) ? cfg0.scale : 1
     const expCollapsedW = Math.round(262 * scale)
@@ -1560,6 +1565,79 @@ module.exports = async function runSelfTest(win, ctx) {
     const afterClose = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed()).length
     push('关掉之后第二只窗口不留残影', afterClose === 1 && miniOf().length === 0,
       '窗口数=' + afterClose + ' 残留=' + miniOf().length)
+
+    // ── 25. 你在不在：静默陪办公 ─────────────────────────
+    // 全部用 __petSysIdle 注入，不依赖真实键鼠（否则跑自检的人一动鼠标就全乱）
+    const idleProbe = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      const out = {}
+      try {
+        window.__petQuiet(true)
+        window.__petIdleLock(true)          // 关掉主进程那 5 秒一报
+        window.__petSetState('stand')
+        await w(200)
+        // ① 你在敲键盘（静默 5 秒）→ 该凑过来一起干活
+        window.__petSysIdle(5)
+        out.here = window.__petIdleInfo()
+        // ② 你去开会了（静默 5 分钟）→ 不该还在上班
+        window.__petSysIdle(300)
+        out.away = window.__petIdleInfo()
+        // ③ 你到底走没走，也要能问出来
+        out.awayFlag = window.__petIdleInfo().away
+        // ④ 没有这个数（平台不支持）→ 不许瞎猜
+        window.__petSysIdle(null)
+        out.unknown = window.__petIdleInfo()
+      } finally {
+        window.__petSysIdle(null)
+        window.__petIdleLock(false)
+        window.__petQuiet(false)
+        window.__petSetState('stand')
+      }
+      return out
+    })()`)
+    push('你在敲键盘 → 它凑过来一起办公（不必非高峰）',
+      idleProbe.here.urge > 0 && idleProbe.here.away === false,
+      '静默 5 秒：urge=' + idleProbe.here.urge + ' away=' + idleProbe.here.away)
+    push('你走开 5 分钟 → 它不再上班（改去歇着）',
+      idleProbe.away.urge === 0 && idleProbe.awayFlag === true,
+      '静默 300 秒：urge=' + idleProbe.away.urge + ' away=' + idleProbe.awayFlag)
+    push('拿不到静默秒数时不乱猜（不因为「不知道」就说你走了）',
+      idleProbe.unknown.sysIdle === -1 && idleProbe.unknown.away === false,
+      'sysIdle=' + idleProbe.unknown.sysIdle + ' away=' + idleProbe.unknown.away)
+
+    // 「你回来了」只在离开→回来那个边沿说一次，不能每秒刷
+    const comeBack = await exec(`(async () => {
+      const w = (ms) => new Promise(r => setTimeout(r, ms))
+      const out = { speeches: [] }
+      const orig = await window.pet.getConfig()
+      try {
+        window.__petQuiet(true); window.__petIdleLock(true)
+        // 台词可能被前面的用例关过；这条专测「会不会说」，所以先确保开着
+        await window.pet.setConfig({ say: true })
+        await w(200)
+        window.__petSysIdle(600)            // 先算离开
+        await w(120)
+        const before = document.getElementById('speech')
+        out.beforeText = before ? before.textContent : ''
+        window.__petSysIdle(3)              // 回来了
+        await w(320)
+        const el = document.getElementById('speech')
+        out.spoke = !!(el && el.textContent && el.textContent !== out.beforeText)
+        out.text = el ? el.textContent : ''
+        // 连着再报几次「你在」不该重复说
+        window.__petSysIdle(4)
+        await w(120)
+        out.stillSame = (document.getElementById('speech') || {}).textContent === out.text
+      } finally {
+        await window.pet.setConfig({ say: orig.say !== false })
+        window.__petSysIdle(null); window.__petIdleLock(false)
+        window.__petQuiet(false); window.__petSetState('stand')
+      }
+      return out
+    })()`)
+    push('你回来时会说一句（离开 → 回来才说，不是每 5 秒刷一次）',
+      comeBack.spoke === true && comeBack.stillSame === true,
+      '说话=' + comeBack.spoke + ' 内容「' + String(comeBack.text || '').slice(0, 14) + '」 不重复=' + comeBack.stillSame)
 
     // ── 24. 稳定性四修 ───────────────────────────────────
     // ① 单实例：不只看代码，真拉起第二个进程去抢锁，它必须抢不到

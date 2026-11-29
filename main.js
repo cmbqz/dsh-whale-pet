@@ -2821,6 +2821,17 @@ function hookEnvironment() {
 
   // ③ 开机自启那种「刚起来还没屏幕信息」的情况，起来后补一次
   setTimeout(() => { if (win && !win.isDestroyed()) relayoutNow('startup-settle') }, 2200)
+
+  // ④ 你还在不在电脑前 —— 每 5 秒报一次「键鼠静默了多少秒」。
+  //    它靠这个决定「陪你一起干活」还是「你走了我也歇会儿」。
+  //    这个数只有系统知道（powerMonitor.getSystemIdleTime 数的是全系统键鼠），
+  //    窗口里的 mousemove 只能看到鼠标在自己身上那几像素。
+  setInterval(() => {
+    if (!win || win.isDestroyed()) return
+    let idle = 0
+    try { idle = powerMonitor.getSystemIdleTime() } catch { return }   // 个别平台不支持就一整条都不发
+    try { win.webContents.send('pet:idle', { sec: idle }) } catch { /* 窗口正在关闭 */ }
+  }, 5000)
 }
 
 app.on('window-all-closed', () => {

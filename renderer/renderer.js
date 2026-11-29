@@ -744,9 +744,11 @@ const I18N = {
     lazy: ['有点困…', '发会儿呆', '嗯…'],
     peak: ['现在高峰价，不急就等会儿'],
     roll: ['滚一圈！', '转晕了…', '看我打滚'],
+    // 你回来了（键鼠从长时间静默里恢复）。这句只在「离开 → 回来」那个边沿说一次
+    return: ['回来了？', '哦，你还在啊', '等你好久了', '去哪了嘛'],
     state: {
       stand: ['站会儿', '起来活动一下', '嗯…还是站着吧', '站在这儿看你'],
-      work: ['上班中，别打扰', '先把这阵忙完', '敲键盘…敲键盘…'],
+      work: ['上班中，别打扰', '先把这阵忙完', '敲键盘…敲键盘…', '你在忙，我也干活'],
       stretch: ['伸个懒腰…', '坐久了，拉一下', '啊——舒服'],
       prone: ['累了，趴一下', '地面凉凉的，趴会儿', '不想站了', '趴一下就好'],
       supine: ['翻个身躺平', '躺一下，就一下', '仰着比较舒服'],
@@ -779,9 +781,10 @@ const I18N = {
     lazy: ['A bit sleepy…', 'Spacing out', 'Mm…'],
     peak: ['Peak pricing now — wait if you can'],
     roll: ['Roll!', 'Dizzy…', 'Watch me tumble'],
+    return: ['You are back.', 'Oh. Still here.', 'Waited for you.', 'Where did you go?'],
     state: {
       stand: ['Standing a bit', 'Stretch my legs', 'Mm… standing is fine', 'Watching you from here'],
-      work: ['Working — hold on', 'Getting through this batch', 'Type type type…'],
+      work: ['Working — hold on', 'Getting through this batch', 'Type type type…', 'You work, I work'],
       stretch: ['Big stretch…', 'Sat too long, gotta stretch', 'Aah— nice'],
       prone: ['Tired, lying down', "Floor's cool, staying here", "Don't wanna stand", 'Just a short rest'],
       supine: ['Flopping onto my back', 'Just lying down, briefly', 'Back feels better'],
@@ -811,9 +814,10 @@ const I18N = {
     lazy: ['ちょっと眠い…', 'ぼーっとしてる', 'ん…'],
     peak: ['今はピーク価格、急ぎじゃなければ待って'],
     roll: ['ころん！', '目が回る…', '見て、転がるよ'],
+    return: ['おかえり', 'あ、まだいた', 'ずっと待ってた', 'どこ行ってたの'],
     state: {
       stand: ['ちょっと立ってる', '体を動かそう', 'ん…やっぱり立つ', 'ここから見てるね'],
-      work: ['仕事中、ちょっと待って', 'この山を片付ける', 'カタカタ…'],
+      work: ['仕事中、ちょっと待って', 'この山を片付ける', 'カタカタ…', 'あなたが働くなら私も'],
       stretch: ['のびーっ…', '座りすぎ、伸ばさなきゃ', 'あー、気持ちいい'],
       prone: ['疲れた、うつぶせ', '床がひんやり、ここにいる', '立ちたくない', 'ちょっとだけ'],
       supine: ['ごろっと仰向け', 'ちょっとだけ寝転ぶ', '仰向けが楽'],
@@ -1027,6 +1031,16 @@ let cursorPt = null
 let cursorLocked = false      // 自检期间锁住光标通道，别被真实鼠标冲掉
 let gazeX = 0, gazeY = 0
 
+// ── 你还在不在电脑前 ────────────────────────────────────
+// 系统那边每 5 秒报一次「键鼠静默了多少秒」。这一个数字把两件事分开了：
+//   · 静默很短（你在敲键盘/动鼠标）→ 它凑过来一起干活
+//   · 静默很久（你去开会/吃饭了）  → 它不用再表演给人看，自己去趴着
+// -1 = 还没收到第一报（刚启动）或这个平台不支持，此时一切照旧，不做任何猜测。
+let sysIdle = -1
+let idleLocked = false        // 自检钉住用（跟 cursorLocked 一个道理）
+const AWAY_SEC = 210          // 静默超过 3 分半算「你不在」
+const HERE_SEC = 90           // 90 秒内有动静算「你在」
+
 /** 它「眼睛」所在的那个点：身体中线 + 胸口高度，全屏幕坐标。
  *  注视方向和自检都从这里取，只写一份公式，免得两边算法漂了。 */
 function petCenter() {
@@ -1231,6 +1245,12 @@ function syncWorkBarPos(clip) {
 function workUrge() {
   if (!artPoses.work) return 0
   if (favAction() === 'work') return 7
+  // 你走开了：它不用「陪」谁，去趴着比坐在桌前更合理
+  if (sysIdle >= AWAY_SEC) return 0
+  // 你在敲键盘 → 它在旁边也坐下干活。
+  // 这条跟高峰时段是两回事：以前只有峰时它才上班，所以周末和晚上永远看不到它工作；
+  // 但它陪你加班这件事，本来就跟你花多少钱无关。
+  if (sysIdle >= 0 && sysIdle < HERE_SEC) return 5
   return lastSnapshot && lastSnapshot.peak ? 7 : 0
 }
 
@@ -1255,6 +1275,10 @@ function nextOptions(state) {
   // 闷久了会背过身去（不理你）。权重压得低：多数时候它还是愿意面对你，
   // 不然一整天对着个后脑勺就成了摆设。
   if (state === 'stand' && mood.bore > 12 && artPoses.back) pairs.push(['back', 2])
+  // 你已经走了（键鼠静默超过 3 分半）：没人看的时候站着最没意义，
+  // 给它一条「去趴着/睡」的路。权重不压到极端 —— 万一你只是看视频没动键鼠，
+  // 它一直睡着也不像活的。
+  if (state === 'stand' && sysIdle >= AWAY_SEC) pairs.push(['prone', 6], ['sleep', 3])
   const fav = favAction()
   if (fav !== 'auto' && fav !== state && POSES[fav]) {
     const i = pairs.findIndex(([n]) => n === fav)
@@ -3539,6 +3563,35 @@ window.pet.onCursor((p) => {
   if (p && isFinite(p.x) && isFinite(p.y)) cursorPt = p
 })
 
+/**
+ * 键鼠静默秒数变了。
+ * 只在这里做两件事：记住数（其余逻辑在读的时候取），和抓两个边沿
+ * （「你走了」/「你回来了」各说一次，中间不啰嗦）。
+ */
+function applyIdle(sec) {
+  const prev = sysIdle
+  sysIdle = sec
+  // 第一次收到：只记数，不判边沿 —— 否则一开机就「你回来了」，明显是假的
+  if (prev < 0) return
+  const wasAway = prev >= AWAY_SEC
+  const isAway = sec >= AWAY_SEC
+  if (!wasAway && isAway) {
+    // 你走开了：它就不装了，从桌前站起来去趴着
+    // （只掐这一种：正在走/正在睡就别打扰它自己那套节奏）
+    if (!quietMode && curState === 'work') enterState('prone', false)
+  } else if (wasAway && sec < 25) {
+    // 你回来了：打个招呼，并且顺着光标看过去（回来的第一眼要看人）
+    if (cfg.say) {
+      try { showSpeech(fill(pick(pool('return'))), 'happy') } catch { /* 界面还没准备好 */ }
+    }
+  }
+}
+
+window.pet.onIdle((p) => {
+  if (idleLocked) return
+  if (p && isFinite(p.sec)) applyIdle(Number(p.sec))
+})
+
 // 走到显示器边缘 → 转身往回走，别贴着边不动
 window.pet.onWalkEnd((info) => {
   // 窗口停了就是「没在移动」了，帧要从侧身走路换回原地爬。
@@ -3931,6 +3984,19 @@ window.__petCursor = (x, y) => { cursorPt = { x, y }; return cursorPt }
 window.__petCenter = petCenter
 // 自检用：关掉主进程的光标上报，让 __petCursor 钉的值能留住
 window.__petCursorLock = (v) => { cursorLocked = !!v; return cursorLocked }
+// 自检用：钉住「键鼠静默了多少秒」。真实系统那一报会把钉的值冲掉，所以连通道一起关
+window.__petSysIdle = (sec) => {
+  if (sec === null) { sysIdle = -1; return sysIdle }
+  applyIdle(Number(sec))
+  return sysIdle
+}
+window.__petIdleLock = (v) => { idleLocked = !!v; return idleLocked }
+window.__petIdleInfo = () => ({
+  sysIdle,
+  away: sysIdle >= AWAY_SEC,
+  urge: workUrge(),
+  awaySec: AWAY_SEC
+})
 // 自检用：往弹簧里灌一个极端冲量，验证安全阀真的会拦住（复现「压成一坨」那条路）
 window.__petPoseKick = (sqY, sqX) => { V.sqY += sqY; V.sqX += sqX; return { vSqY: V.sqY, vSqX: V.sqX } }
 // 自检用：走动的状态与租约（验「通知没来也会自己收回站姿」）
