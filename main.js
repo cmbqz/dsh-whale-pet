@@ -117,6 +117,7 @@ const DEFAULT_CONFIG = {
   say: true,               // 角色会不会冒出小台词
   remind: true,            // 到点提个醒：连着坐满 50 分钟喊你起身喝水；每天 22 点报一句今日小结
   remindEvery: 50,         // 坐多久提醒一次（分钟），托盘里可改
+  focusUntil: 0,           // 专注模式截止时间戳：这段时间它不乱跑、不自己换姿势
   scale: 1,                // 角色大小（0.55 ~ 2.0 连续可调，窗口按同一比例缩放）
   roam: true,              // 允许它自己在桌面底部走动（是真的在移动窗口，不是原地抖动）
   // 常用动作：auto = 随它自己；其余值是它「更爱做」的那个姿势。
@@ -265,13 +266,33 @@ function writeMood(m) {
 
 /** 托盘里改设置：存盘 + 刷新菜单 + 通知界面 */
 function updateConfig(patch) {
+  const focusChanged = patch && 'focusUntil' in patch && Number(patch.focusUntil) !== Number(config.focusUntil)
   config = { ...config, ...patch }
   saveConfig()
   if (tray) tray.setContextMenu(buildTrayMenu())
+  if (focusChanged) scheduleFocusMenuRefresh()
   if (win && !win.isDestroyed()) {
     try { win.webContents.send('config:changed', { ...config }) } catch { /* 忽略 */ }
     applyBounds(expanded)      // 改了大小立刻按新尺寸重排，不用等下次切换
   }
+}
+
+// 托盘那行「专注中 · 还剩 X 分」是拼死的字符串，不刷新就一直是旧数字。
+// 不搞每秒滴答，只在「到点」和「中途几个整点」各刷一次，够用了。
+let focusRefreshTimer = null
+function scheduleFocusMenuRefresh() {
+  if (focusRefreshTimer) { clearTimeout(focusRefreshTimer); focusRefreshTimer = null }
+  const left = focusLeftMs()
+  if (left <= 0) return
+  // 到点那次必须刷（标签要从「专注中」变回「别乱跑」）；
+  // 中途每 5 分钟刷一次，让「还剩几分钟」大致跟得上。
+  const next = left > 5 * 60000 ? 5 * 60000 : left + 50
+  focusRefreshTimer = setTimeout(() => {
+    focusRefreshTimer = null
+    if (tray && !tray.isDestroyed()) { try { tray.setContextMenu(buildTrayMenu()) } catch { /* 忽略 */ } }
+    if (focusLeftMs() > 0) scheduleFocusMenuRefresh()
+  }, next)
+  focusRefreshTimer.unref?.()
 }
 
 // ── 皮套（skin pack）────────────────────────────────────────
@@ -1191,6 +1212,25 @@ function dimsFor(next) {
   return { w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(baseH * k)) }
 }
 
+/**
+ * 自检时把「想要的」和「系统实际给的」都记进文件。
+ * 光 console.log 不行：Windows 上 GUI 进程的 stdout 回不到调用方，日志会全丢。
+ * 顺带记下走的是哪条路径（applyBounds / dragEnd），否则尺寸不对时没法判断是谁干的。
+ */
+function logBounds(tag, next, want) {
+  if (!process.env.PET_SELFTEST) return
+  try {
+    const got = win && !win.isDestroyed() ? win.getBounds() : { width: 0, height: 0 }
+    fs.appendFileSync(path.join(app.getPath('temp'), 'pet-bounds.log'), JSON.stringify({
+      tag, next,
+      want: { w: want.w, h: want.h },
+      got: { w: got.width, h: got.height },
+      k: scaleFactor(),
+      panelContentH
+    }) + '\n')
+  } catch { /* 记不下来不影响主流程 */ }
+}
+
 function applyBounds(next) {
   if (!win) return
   expanded = next
@@ -1209,6 +1249,7 @@ function applyBounds(next) {
 
   if (process.env.PET_SELFTEST) console.log('AB ' + JSON.stringify({ next, w, h, k: scaleFactor(), ax, ay, x, y }))
   win.setBounds({ x, y, width: w, height: h })
+  logBounds('applyBounds', next, { w, h })
 }
 
 function createWindow() {
@@ -1439,7 +1480,19 @@ ipcMain.on('window:set-ignore-mouse', (_e, ignore) => {
   else win.setIgnoreMouseEvents(false)
 })
 
-ipcMain.on('window:set-expanded', (_e, next) => applyBounds(!!next))
+ipcMain.on('window:set-expanded', (_e, next) => {
+  const open = !!next
+  const was = expanded
+  applyBounds(open)
+  // 「面板开不开」的唯一真相在渲染层（气泡在它那儿）。外面只让主进程收起时，
+  // 渲染层的气泡还开着，它每 1.2 秒一次的尺寸对账会按 open=true 把窗口重新撑回去，
+  // 两边打架 → 窗口在收起尺寸和展开尺寸之间来回跳（实测能在 394 和 516 之间飘好几秒）。
+  // 所以这里补一句，让渲染层跟着收起。它收到后已经是收起态，不会回环。
+  if (!open && was && win && !win.isDestroyed()) {
+    collapseGraceUntil = Date.now() + 900
+    try { win.webContents.send('ui:collapse') } catch { /* 忽略 */ }
+  }
+})
 
 // 渲染层把气泡实际高度报上来：面板高度跟着内容长，永远不会把气泡裁一半
 ipcMain.on('ui:panel-height', (_e, h) => {
@@ -1457,11 +1510,16 @@ ipcMain.on('ui:panel-height', (_e, h) => {
  */
 let syncStuck = 0
 let syncIgnoreUntil = 0
+// 主进程强制收起后的短暂宽限：渲染层每 1.2 秒报一次「我这儿开着吗」，
+// 收起的那一瞬间路上可能正带着一条「开着」的旧消息，到了就会把窗口又撑回去。
+// 这 900ms 里，凡是「说开着、但主进程已经收起」的对账一律当旧的丢掉。
+let collapseGraceUntil = 0
 ipcMain.on('ui:sync-bounds', (_e, p) => {
   if (!win || win.isDestroyed() || Date.now() < syncIgnoreUntil) return
   const v = Math.round(Number(p && p.contentH) || 0)
   if (v > 0 && Math.abs(v - panelContentH) >= 4) panelContentH = v
   const open = !!(p && p.open)
+  if (open && !expanded && Date.now() < collapseGraceUntil) return
   const { w, h } = dimsFor(open)
   const b = win.getBounds()
   expanded = open
@@ -1471,7 +1529,9 @@ ipcMain.on('ui:sync-bounds', (_e, p) => {
   applyBounds(open)
   const nb = win.getBounds()
   if (Math.abs(nb.width - w) > 1 || Math.abs(nb.height - h) > 1) {
-    if (++syncStuck >= 3) { syncStuck = 0; syncIgnoreUntil = Date.now() + 60 * 1000 }
+    // 连着 3 次设不成（比如屏幕真的装不下）就先停一会儿，别在那儿反复重排抖动。
+    // 停 15 秒而不是 60 秒：真卡住时用户要等一分钟窗口才回正，那太久了。
+    if (++syncStuck >= 3) { syncStuck = 0; syncIgnoreUntil = Date.now() + 15 * 1000 }
   } else syncStuck = 0
 })
 
@@ -1548,6 +1608,7 @@ function endDrag(cancel) {
   if (Math.abs(cur.width - w) > 1 || Math.abs(cur.height - h) > 1) {
     // 尺寸本身不对（比如刚改过缩放）才补齐，同级尺寸只 move
     win.setBounds({ x: nx, y: ny, width: w, height: h })
+    logBounds('dragEnd', expanded, { w, h })
   } else {
     win.setPosition(nx, ny)
   }
@@ -1966,9 +2027,45 @@ function favSubmenu() {
     click: () => updateConfig({ favAction: v })
   }))
   items.push({ type: 'separator' })
+  // 选了同一个（radio 已经打勾）时配置没变，不会触发「换姿势」——
+  // 给一条明确的重做入口，想再看一次就点它。
+  if (cur !== 'auto') {
+    items.push({
+      label: '现在再做一次',
+      click: () => {
+        if (win && !win.isDestroyed()) { try { win.webContents.send('ui:do', cur) } catch { /* 忽略 */ } }
+      }
+    })
+  }
   // 上班帧原来只认峰谷；这里说明白：把它设成常用动作，就不再受时段限制
   items.push({ label: '「坐桌前」不看峰谷，随时能看', enabled: false })
   return items
+}
+
+// ── 专注模式：接下来一段时间它不乱跑、不自己换姿势 ──────────
+// 你正在写东西的时候，一只在屏幕上溜达的桌宠是干扰而不是陪伴。
+// 这里只是「别动」，不等于关掉：看余额、摸头、说话都照常。
+function focusLeftMs() {
+  const until = Number(config.focusUntil)
+  return isFinite(until) ? Math.max(0, until - Date.now()) : 0
+}
+
+function focusMenuLabel() {
+  const left = focusLeftMs()
+  if (left <= 0) return '别乱跑（专心干活）'
+  const m = Math.ceil(left / 60000)
+  return '专注中 · 还剩 ' + (m >= 60 ? Math.floor(m / 60) + ' 小时 ' + (m % 60) + ' 分' : m + ' 分钟')
+}
+
+function focusSubmenu() {
+  const pick = (min) => () => updateConfig({ focusUntil: Date.now() + min * 60000 })
+  return [
+    { label: '专注 30 分钟', click: pick(30) },
+    { label: '专注 1 小时', click: pick(60) },
+    { label: '专注 2 小时', click: pick(120) },
+    { type: 'separator' },
+    { label: '现在就能动（取消专注）', click: () => updateConfig({ focusUntil: 0 }) }
+  ]
 }
 
 function buildQuickMenu() {
@@ -1991,6 +2088,7 @@ function buildQuickMenu() {
     // 常用动作：只调权重，不锁死。加在右键菜单里而不是面板里 ——
     // 面板一展开窗口就很大了，再加一行又要往上长一截，不值当。
     { label: '常用动作（当前：' + favLabelOf(config.favAction) + '）', submenu: favSubmenu() },
+    { label: focusMenuLabel(), submenu: focusSubmenu() },
     { type: 'separator' },
     ...agentMenuItems(),
     { type: 'separator' },
@@ -2061,7 +2159,9 @@ function showHelp() {
       '健康：连着坐满 50 分钟它会喊你起来喝水，每天最多三次；',
       '      每天 22 点报一句今日小结（花了多少、占预算几成）。',
       '智能：面板最下面「模型」那块可以填自己的 API Key，',
-      '      打开「让它说话」后台词由模型现编（默认关闭，关着不花钱）。'
+      '      打开「让它说话」后台词由模型现编（默认关闭，关着不花钱）。',
+      '专注：右键「别乱跑」选 30 分 / 1 小时 / 2 小时，这段时间它站着不动，',
+      '      看余额、摸头、说话都照常；到点会说一句然后自己恢复。'
     ].join('\n')
   })
 }
@@ -2110,6 +2210,7 @@ function buildTrayMenu() {
       checked: config.roam !== false,
       click: (item) => updateConfig({ roam: item.checked, roamSet: true })
     },
+    { label: focusMenuLabel(), submenu: focusSubmenu() },
     {
       label: '提醒设置',
       submenu: [
@@ -2187,6 +2288,8 @@ app.whenReady().then(() => {
   loadConfig()
   createWindow()
   createTray()
+  // 上次退出时还在专注窗口里（focusUntil 存盘了）→ 把托盘标签续上，别显示成「没在专注」
+  scheduleFocusMenuRefresh()
 
   setInterval(async () => {
     if (!win || win.isDestroyed()) return

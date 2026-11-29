@@ -94,6 +94,10 @@ let lastSnapshot = null
 let cfg = {}
 let dsh = { model: null, effort: null, ok: false }
 let idleTimer = null
+// 「安静模式」：自检专用。开着的时候它不自己换姿势、不待机搞小动作。
+// 只停 idleTimer 是不够的 —— 换姿势那个 stateTimer 还在跑，到点照样把姿势换掉，
+// 断言就会读到别的动作（实测：这条路上「打哈欠」被换成了「摇晃」）。
+let quietMode = false
 let hovering = false
 const IDLE_MS = 15000          // 15 秒没操作就自动收起
 
@@ -1010,6 +1014,13 @@ let walking = false   // 此刻是不是真的在桌面上移动（决定放走�
 // 结果就是窗口不动、人一直挂在侧身走路帧上 —— 看起来像「侧着身僵在那儿」。
 // 做法是「谁置 true，谁负责到期」：兜个底，超时没收到通知就自己收回站姿。
 let walkDeadline = 0
+// 专注模式上一拍是不是开着：用来抓「到点了」这个边沿，好说一句「我可以动了」
+let focusSeen = false
+// 「这一次是我让它走的」：专注模式挡自动走动，但不挡你亲口下的指令
+let walkForceOnce = false
+// 起步次数：自检要区分「真的起步了」和「被闸拦下了」——
+// 只看 walking 会受屏幕边缘影响（走到边上一撞就停），那是几何问题，不是逻辑问题
+let walkStarts = 0
 
 // 每个状态：停留多久（秒区间）、下一步可能去哪（带权重）
 // 2026-11-28 提高活跃度：站着的时间压短、爬行的权重抬上去，
@@ -1068,6 +1079,12 @@ function dutyEverySec() {
   const m = Number(cfg.remindEvery)
   const min = isFinite(m) && m > 0 ? Math.max(10, Math.min(240, m)) : 50
   return min * 60
+}
+
+/** 专注模式：这段窗口里它不乱跑、不自己换姿势（看余额、摸头、说话都照常） */
+function focusOn() {
+  const until = Number(cfg.focusUntil)
+  return isFinite(until) && until > Date.now()
 }
 
 function localDayKey() {
@@ -1432,8 +1449,15 @@ function scheduleNext() {
   const b = BEHAVIOR[curState] || BEHAVIOR.stand
   const [lo, hi] = b.dwell
   stateTimer = setTimeout(() => {
+    if (quietMode) return                       // 安静模式：到点也不许自己换姿势
     // 面板开着、或者刚被摸过，就先安分待着，别在你看数据的时候满地爬
     if (bubbleOpen || Date.now() - lastInteractAt < 2500) { scheduleNext(); return }
+    // 专注模式：不主动换姿势、不走动。正在走的那一趟先停下站好
+    if (focusOn()) {
+      if (walking || curState === 'crawl') { stopWalking(); enterState('stand', false) }
+      scheduleNext()
+      return
+    }
     let next = weightedNext(nextOptions(curState))
     // 铁律：余额高低一律不影响它怎么动。动作库、走动频率、互动反应都只看「心情」，
     // 跟钱包无关——没钱是主人的事，不该让它变成一块石头。
@@ -1450,6 +1474,7 @@ function scheduleNext() {
 /** 开始走动：置 walking，同时记下「这趟走动的租约什么时候到期」 */
 function beginWalk(dir, ms) {
   const dur = Math.max(600, Number(ms) || 2000)
+  walkStarts++                      // 只给自检看：这一趟是「真的起步了」还是被闸拦下了
   walking = true
   // 主进程到点会发 walk-end；兜底再宽 1.2 秒，只有「通知根本没来」时才会用到
   walkDeadline = Date.now() + dur + 1200
@@ -1485,7 +1510,7 @@ function enterState(name, withLine) {
     // 看起来像卡住了 —— 这也是之前「没看到它爬」的一半原因。
     walking = false
     walkDeadline = 0
-    if (cfg.roam !== false && !bubbleOpen) beginWalk(dir, 7200 + Math.random() * 4200)
+    if (cfg.roam !== false && !bubbleOpen && (!focusOn() || walkForceOnce)) beginWalk(dir, 7200 + Math.random() * 4200)
     sound.crawl()
   } else if (from === 'crawl') {
     stopWalking()
@@ -1785,6 +1810,13 @@ function frameStep(now) {
     paintWorkBar(false)
     // 按固定步长累计在岗时间（不是 dt 累加）：机器卡一下也不至于把「坐了一小时」算错
     stepDuty(0.25)
+    // 专注时间到了要说一声，否则它会突然开始走动，看着像「刚才卡住了」
+    if (focusOn()) {
+      focusSeen = true
+    } else if (focusSeen) {
+      focusSeen = false
+      if (cfg.say !== false) showSpeech('专注结束，我可以动啦', '')
+    }
   }
 
   // 情绪慢慢淡下去，顺便决定这会儿是什么心情
@@ -3057,7 +3089,7 @@ whaleWrap.addEventListener('mousedown', (e) => {
  * 只在允许走动、且面板没开着的时候才躲（面板开着时窗口不能乱跑）。
  */
 function dodgeAway(cx) {
-  if (cfg.roam === false || bubbleOpen) return false
+  if (cfg.roam === false || bubbleOpen || focusOn()) return false
   const r = whaleWrap.getBoundingClientRect()
   const away = cx < r.left + r.width / 2 ? 1 : -1      // 戳左边就往右躲
   crawlDir = away
@@ -3303,16 +3335,20 @@ window.pet.onWalkEnd((info) => {
 // ── 右键菜单「让它做点什么」 ────────────────────────────
 // 它自己也会切姿势，但那是等它想起来；这里是你直接指挥。
 window.pet.onDo((what) => {
-  if (what === 'walk') {
+  // 「去走两圈」和「爬」是同一件事：换个说法而已
+  if (what === 'walk' || what === 'crawl') {
     // 先停一下再走：正在走的时候重复调 walk 会被 walkStart 的防重入挡掉
     stopWalking()
     setTimeout(() => {
       crawlDir = Math.random() < 0.5 ? -1 : 1
+      // 专注模式是「别自己乱跑」；你亲口让它走，那就放行这一次，专注本身不取消
+      walkForceOnce = true
       enterState('crawl', true)
+      walkForceOnce = false
     }, 240)
     return
   }
-  if (['stretch', 'prone', 'sleep', 'stand'].includes(what)) {
+  if (['stretch', 'supine', 'prone', 'sleep', 'stand', 'work'].includes(what)) {
     if (bubbleOpen) setBubble(false)     // 面板挡在它前面，动作就白做了
     enterState(what, true)
   }
@@ -3604,6 +3640,15 @@ window.__petBarReport = () => { barReport(); return window.__petWork() }
 window.__petDutyState = () => ({ sec: Math.round(duty.sec), fired: duty.fired, day: duty.day, every: dutyEverySec(), max: DUTY_MAX_PER_DAY })
 window.__petDutyTick = (sec) => { stepDuty(Number(sec) || 0); return window.__petDutyState() }
 window.__petDutyReset = () => { duty.sec = 0; duty.fired = 0; duty.day = ''; return window.__petDutyState() }
+// 自检用：专注模式（不改磁盘配置，只在内存里把这扇窗开/关）
+window.__petFocus = (ms) => {
+  const saved = cfg.focusUntil
+  if (ms === undefined) return { on: focusOn(), left: Math.max(0, Number(cfg.focusUntil) - Date.now()) || 0, seen: focusSeen }
+  cfg = { ...cfg, focusUntil: ms === 0 ? 0 : Date.now() + Number(ms) }
+  if (ms === 0) focusSeen = false
+  return { on: focusOn(), left: Math.max(0, Number(cfg.focusUntil) - Date.now()) || 0 }
+}
+window.__petFocusRestore = (v) => { cfg = { ...cfg, focusUntil: v || 0 }; focusSeen = false; return focusOn() }
 window.__petSummary = (hour, reset, snap) => {
   if (reset) summaryDay = ''
   const saved = lastSnapshot
@@ -3634,8 +3679,16 @@ window.__petBarHide = () => { barShowUntil = 0; paintWorkBar(true); return windo
 // 视线跟随在播小动作时是被压掉的（`!action` 守卫），不静音的话那条断言
 // 会随「恰好赶上它在打哈欠」时红时绿。
 window.__petQuiet = (on) => {
-  if (on) { pauseIdle(); action = null } else { resumeIdle() }
-  return { busy: !!action }
+  quietMode = !!on
+  if (on) {
+    pauseIdle()
+    action = null
+    clearTimeout(stateTimer)                    // 已经排上的那一拍也撤掉
+  } else {
+    resumeIdle()
+    scheduleNext()                              // 放开后重新排，别让它从此不动
+  }
+  return { busy: !!action, quiet: quietMode }
 }
 window.__petCursor = (x, y) => { cursorPt = { x, y }; return cursorPt }
 window.__petCenter = petCenter
@@ -3644,11 +3697,14 @@ window.__petCursorLock = (v) => { cursorLocked = !!v; return cursorLocked }
 // 自检用：往弹簧里灌一个极端冲量，验证安全阀真的会拦住（复现「压成一坨」那条路）
 window.__petPoseKick = (sqY, sqX) => { V.sqY += sqY; V.sqX += sqX; return { vSqY: V.sqY, vSqX: V.sqX } }
 // 自检用：走动的状态与租约（验「通知没来也会自己收回站姿」）
+// 顺带把三道闸的状态一起报出来：走不动的时候要一眼看出是哪一道挡的
 window.__petWalkState = () => ({
   walking,
   left: walkDeadline ? Math.max(0, Math.round(walkDeadline - Date.now())) : 0,
   clip: curClipName,
-  state: curState
+  state: curState,
+  starts: walkStarts,
+  gates: { roam: cfg.roam !== false, bubble: !!bubbleOpen, focus: focusOn() }
 })
 // 自检用：伪造一次「已经开始走、但永远收不到 walk-end」的卡死现场
 window.__petWalkForce = (ms) => {
@@ -3791,7 +3847,26 @@ window.pet.onConfig((next) => {
   const langChanged = (next.lang || 'auto') !== (cfg.lang || 'auto')
   const agentsChanged = JSON.stringify(next.profiles || []) !== JSON.stringify(cfg.profiles || []) ||
     next.activeProfile !== cfg.activeProfile
+  const wasFocus = focusOn()
+  const prevFav = (cfg && cfg.favAction) || 'auto'
   cfg = next
+  // 刚被设成专注：说一句，别让人以为它卡住了
+  if (!wasFocus && focusOn()) {
+    focusSeen = true
+    if (cfg.say !== false && !bubbleOpen) showSpeech('好，我不乱跑了，你专心干活', '')
+  }
+  // 常用动作被改成了具体某一项 —— 你要它这会儿做，那就立刻做，别让你等它下一轮（45~100 秒）
+  const favNext = (next.favAction && POSES[next.favAction]) ? next.favAction : 'auto'
+  if (favNext !== 'auto' && favNext !== prevFav) {
+    clearTimeout(stateTimer)
+    if (bubbleOpen) setBubble(false)          // 面板挡在前头就白做了
+    if (favNext === 'crawl') walkForceOnce = true   // 明确指令，专注模式也放行
+    enterState(favNext, true)
+    walkForceOnce = false
+    scheduleNext()
+  } else if (favNext === 'auto' && prevFav !== 'auto') {
+    scheduleNext()                             // 交回给它自己，立刻按新规则排下一轮
+  }
   refreshAiUi()                              // 托盘里改了「让它说话」，面板上的徽标要跟上
   if (langChanged) applyLang()              // 台词语言换了，下一句就用新语言
   if (agentsChanged) syncAgentUI()          // 托盘/另一处改了 Agent 列表也要跟上

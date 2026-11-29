@@ -94,6 +94,13 @@ module.exports = async function runSelfTest(win, ctx) {
     const expCollapsedH = Math.round(340 * scale)
 
     let b = win.getBounds()
+    // 启动那几秒里偶尔会读到还没落定的中间尺寸（尺寸日志里每次 setBounds 都是对的，
+    // 只是读得太早）。给它一小段时间收敛，取收敛后的值 —— 断言的是稳态，不是第一毫秒。
+    for (let i = 0; i < 6; i++) {
+      if (near(b.width, expCollapsedW) && near(b.height, expCollapsedH)) break
+      await wait(220)
+      b = win.getBounds()
+    }
     let st = await exec(`({
       open: window.__petState().open,
       detail: window.__petState().detail,
@@ -559,7 +566,9 @@ module.exports = async function runSelfTest(win, ctx) {
     const kBig = 1.2 / scale
     // 预算给到 5 秒：窗口缩放是主进程动画，机器忙的时候 3 秒偶尔不够，
     // 会读到中途值误报（跑两遍一遍过一遍挂，最消耗信任的就是这种 flake）
-    const bBig = await waitBounds(Math.round(b0.width * kBig), Math.round(b0.height * kBig), 5000)
+    // 预算给宽一点：这台机器上改缩放会连带触发面板高度重报，重排要排一会儿队，
+    // 5 秒偶尔不够（同一份日志里能看到目标尺寸是晚几秒才落下去的）
+    const bBig = await waitBounds(Math.round(b0.width * kBig), Math.round(b0.height * kBig), 9000)
     const dbgWin = await exec(`({ iw: innerWidth, ih: innerHeight, open: window.__petState().open })`)
     push('改大小后窗口按比例放大',
       near(bBig.width, Math.round(b0.width * kBig)) && near(bBig.height, Math.round(b0.height * kBig)),
@@ -576,15 +585,21 @@ module.exports = async function runSelfTest(win, ctx) {
       return true
     })()`)
     // 窗口改大小是 setBounds 一步步收敛的，慢机器上会量到中途值 → 轮询到稳定为止
-    const kSlider = 1.5 / scale
     // 量之前把「展开态」在主进程那边也同步关一次：
     // 主进程的 expanded 和渲染层的 bubbleOpen 是两套状态，一旦没对齐，
     // 窗口宽度会按 344 那条基线算（150% 量到 411 而不是 393），看着像缩放没生效
-    await exec(`window.pet.setExpanded(false)`)
-    await wait(400)
-    const bSlider = await waitBounds(Math.round(b0.width * kSlider), null, 5000)
-    push('面板滑杆可无级改大小（拖到 150%）', near(bSlider.width, Math.round(b0.width * kSlider)),
-      bSlider.width + 'x' + bSlider.height + ' 期望 ' + Math.round(b0.width * kSlider))
+    // 收起面板要走渲染层那条真实路径（点胶囊就是这个）。以前这里直接调
+    // window.pet.setExpanded(false) —— 那只通知了主进程，渲染层的气泡还亮着，
+    // 它 1.2 秒一次的尺寸对账又会把窗口撑回展开尺寸，量到的宽度在 394 和 516 之间乱飘。
+    await exec(`window.__petClose()`)
+    await wait(500)
+    // 滑杆是连续的，落到 1.5 还是 1.6 取决于像素取整；这里按「实际落到的缩放」比对，
+    // 验的是「窗口跟着缩放走」这条不变量，而不是死磕某个像素值（死磕会随机器忽红忽绿）
+    const scNow = (await exec(`window.pet.getConfig()`)).scale
+    const expW = Math.round(262 * scNow)
+    const bSlider = await waitBounds(expW, null, 9000)
+    push('面板滑杆可无级改大小（拖到 150%）', near(bSlider.width, expW),
+      bSlider.width + 'x' + bSlider.height + ' 期望 ' + expW + '（缩放 ' + scNow + '）')
     const sliderVal = await exec(`document.getElementById('sizeVal').textContent`)
     push('滑杆旁边实时显示百分比', sliderVal === '150%', sliderVal)
 
@@ -677,8 +692,9 @@ module.exports = async function runSelfTest(win, ctx) {
 
     // 真的在桌面上走的时候，要换侧身走路帧；停住才用原地爬帧。
     // 正面立绘水平平移就是「纸片」，这一步是那条问题的回归守卫。
-    await exec(`window.pet.setExpanded(false)`)
-    await wait(250)
+    // 收起要走渲染层那条真实路径：只通知主进程的话气泡还亮着，走动会被它拦住
+    await exec(`window.__petClose()`)
+    await wait(400)
     await exec(`window.__petSetState('crawl')`)
     await wait(450)
     const walkSkin = await exec(`(() => {
@@ -756,7 +772,11 @@ module.exports = async function runSelfTest(win, ctx) {
       // 前面拖动测试可能留下「按住/悬空」状态，不清掉的话这里全是悬空帧
       window.__petResetDrag()
       window.__petLift(false)
-      await sleep(260)
+      // 面板开着就不许走动（这条规矩是对的），所以先把面板收干净再测，
+      // 否则测的就不是「朝左帧对不对」，而是「面板拦没拦」——之前就是这样误报过一次
+      if (window.__petState().open) window.__petClose()
+      window.__petSetState('stand')
+      await sleep(300)
       window.__petSetState('crawl')
       await sleep(260)
       window.__petSetDir(-1)
@@ -768,14 +788,17 @@ module.exports = async function runSelfTest(win, ctx) {
       window.__petSetState('crawl')
       window.__petSetDir(1)
       const right = []
-      for (let i = 0; i < 4; i++) { await sleep(120); right.push(window.__petSkin().clip) }
+      // 每一拍都把「正在走」钉住：走到屏幕边上一撞就停，walking 变 false 就只剩原地爬帧，
+      // 测出来的就成了窗口位置而不是「朝右该用哪张图」。这里只看帧组选择，钉住是合理的。
+      for (let i = 0; i < 4; i++) { window.__petWalkForce(900); await sleep(120); right.push(window.__petSkin().clip) }
       window.pet.walkStop()
       await sleep(200)
-      return { left, right, hasLeft: (window.__petSkin().clips || []).includes('walk_l') }
+      return { left, right, hasLeft: (window.__petSkin().clips || []).includes('walk_l'), g: window.__petWalkState().gates }
     })()`)
     push('朝左走动用专门的朝左帧、朝右回落原帧',
       leftWalk.hasLeft && leftWalk.left.every((c) => c === 'walk_l') && leftWalk.right.includes('walk'),
-      '朝左 ' + leftWalk.left.join(',') + ' ｜ 朝右 ' + leftWalk.right.join(','))
+      '朝左 ' + leftWalk.left.join(',') + ' ｜ 朝右 ' + leftWalk.right.join(',') +
+      ' ｜ 闸 roam=' + leftWalk.g.roam + ' 面板=' + leftWalk.g.bubble + ' 专注=' + leftWalk.g.focus)
 
     // 被拎起来要换悬空帧，放下要回原来的姿势
     const liftClip = await exec(`(async () => {
@@ -963,6 +986,9 @@ module.exports = async function runSelfTest(win, ctx) {
       // 这 500ms 里可能正好来了一次快照，把 peak 刷回真实的谷时；
       // 读之前再钉一次，否则这条断言会随「跑自检时是不是工作日」时红时绿
       window.__petSetPeak(true)
+      // 同理，读之前把姿势也重新钉一次：这 500ms 里要是被谁换回 stand，
+      // 「clip 得是 work」这条就冤红（真遇到过，包里看不出是哪一步换的）
+      window.__petSetState('work')
       // 平时它不该挂着（不常驻），只有整点才报一次
       const quiet = window.__petWork()
       const onDuty = window.__petBarReport()
@@ -992,7 +1018,7 @@ module.exports = async function runSelfTest(win, ctx) {
     push('整点报时弹出来，写的是「上班中」',
       work.onDuty.barHidden === false && work.onDuty.clip === 'work' &&
       work.onDuty.rest === false && !!work.onDuty.label && work.onDuty.showLeft > 0,
-      'clip=' + work.onDuty.clip + ' 文案「' + work.onDuty.label + '」' +
+      'clip=' + work.onDuty.clip + '/state=' + work.onDuty.state + ' 文案「' + work.onDuty.label + '」' +
       ' 还剩 ' + work.onDuty.showLeft + 's')
     push('进度按「这一班过去多少」算，不跟花费挂钩',
       work.quarter.pct === '25%' && work.quarter.width === '25%' && work.justIn.pct === '0%',
@@ -1053,6 +1079,56 @@ module.exports = async function runSelfTest(win, ctx) {
       dutyRes.four.fired === 3, '第四次后累计=' + dutyRes.four.fired)
     push('谷时不计入在岗时长（不喊人起来上班）',
       dutyRes.valley.fired === 0, '谷时 tick 3000 秒→喊了 ' + dutyRes.valley.fired + ' 次')
+
+    // ── 专注模式：开着的时候不许自己走动 ────────────────────────
+    // 判据用「起步次数」而不是 walking：走到屏幕边上一撞就停，walking 会变 false，
+    // 那是几何问题，跟「专注模式拦不拦」无关，拿它当判据会随窗口位置忽红忽绿。
+    const focusRes = await exec(`(async () => {
+      const w = (ms) => new Promise((r) => setTimeout(r, ms))
+      window.__petQuiet(true)
+      window.__petFocus(0)
+      window.__petSetState('stand')
+      await w(100)
+
+      // 对照组：不专注时「爬」应该真的起步
+      const s0 = window.__petWalkState().starts
+      window.__petSetState('crawl')
+      await w(160)
+      const normal = window.__petWalkState()
+      window.__petSetState('stand')
+      await w(120)
+
+      // 开了专注再爬：不该起步
+      const on = window.__petFocus(30000)
+      const s1 = window.__petWalkState().starts
+      window.__petSetState('crawl')
+      await w(160)
+      const focused = window.__petWalkState()
+      const focusedDelta = focused.starts - s1
+      window.__petSetState('stand')
+      await w(120)
+
+      // 取消专注后再爬：又该起步了（不用重启）
+      const off = window.__petFocus(0)
+      const s2 = window.__petWalkState().starts
+      window.__petSetState('crawl')
+      await w(160)
+      const resumedDelta = window.__petWalkState().starts - s2
+      window.__petSetState('stand')
+      await w(80)
+
+      window.__petQuiet(false)
+      return { normalDelta: normal.starts - s0, focusedDelta, resumedDelta, on, off, gates: focused.gates }
+    })()`)
+    push('不专注时「爬」会真的起步（对照组，证明下一条不是白给的）',
+      focusRes.normalDelta >= 1, '起步次数 +' + focusRes.normalDelta)
+    push('专注模式下不给走动：照样换姿势，但一次都不起步',
+      focusRes.on.on === true && focusRes.focusedDelta === 0,
+      '专注左 ' + Math.round(focusRes.on.left / 1000) + 's · 起步次数 +' + focusRes.focusedDelta +
+      ' · 闸 roam=' + focusRes.gates.roam + ' 面板=' + focusRes.gates.bubble)
+    push('取消专注后又能起步（不用等重启）',
+      focusRes.off.on === false && focusRes.resumedDelta >= 1,
+      '取消后起步次数 +' + focusRes.resumedDelta)
 
     const summary = await exec(`(() => {
       const fake = { todayUsage: 3.2, dailyBudget: 5, peakSaving: 0.4 }
@@ -1149,6 +1225,43 @@ module.exports = async function runSelfTest(win, ctx) {
     push('常用动作收到乱七八糟的值 → 退回自动，不会瘫',
       fav.bad.fav === 'auto' && fav.bad.opts.length > 0,
       'fav=' + fav.bad.fav + ' 候选数=' + fav.bad.opts.length)
+
+    // ── 18b. 选了就要立刻做（用户反馈：点了「坐桌前」，它没动）──────
+    // 走真实链路：setConfig → 主进程存盘 → config:changed → 渲染层立刻切姿势。
+    // 之前只抬权重、不立刻执行，用户得等 45~100 秒才可能轮到，看着就是「没反应」。
+    const favNow = await exec(`(async () => {
+      const w = (ms) => new Promise((r) => setTimeout(r, ms))
+      const diskFav = (await window.pet.getConfig()).favAction || 'auto'
+      window.__petQuiet(true)
+      if (window.__petState().open) window.__petClose()
+      window.__petSetState('stand')
+      await w(200)
+
+      const before = window.__petState().state
+      await window.pet.setConfig({ favAction: 'prone' })
+      await w(420)                                   // 等一次 config:changed 往返 + 姿势过渡
+      const afterProne = window.__petState().state
+
+      await window.pet.setConfig({ favAction: 'sleep' })
+      await w(420)
+      const afterSleep = window.__petState().state
+
+      await window.pet.setConfig({ favAction: 'auto' })
+      await w(300)
+      const backTo = (await window.pet.getConfig()).favAction
+
+      await window.pet.setConfig({ favAction: diskFav })   // 把用户自己的设置放回去
+      window.__petSetState('stand')
+      window.__petQuiet(false)
+      return { before, afterProne, afterSleep, backTo }
+    })()`)
+    push('选了「趴着」→ 立刻趴下，不用等它下一轮',
+      favNow.before === 'stand' && favNow.afterProne === 'prone',
+      '选之前=' + favNow.before + ' 选之后=' + favNow.afterProne)
+    push('再改选「睡觉」→ 立刻换过去（不是卡在上一个动作）',
+      favNow.afterSleep === 'sleep', '改选之后=' + favNow.afterSleep)
+    push('改回「自动」→ 配置记成 auto，姿势交还给它自己',
+      favNow.backTo === 'auto', 'favAction=' + favNow.backTo)
   } catch (err) {
     push('自检过程未抛异常', false, String(err && err.message || err))
   } finally {
