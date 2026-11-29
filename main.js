@@ -133,6 +133,10 @@ const DEFAULT_CONFIG = {
   // 常用动作：auto = 随它自己；其余值是它「更爱做」的那个姿势。
   // 只在权重上加一档偏好，不是锁死成一个循环——它还是会有别的动作。
   favAction: 'auto',
+  // 动静程度：quiet（安静）/ normal（正常）/ lively（活泼）。
+  // 要的是「一档管住整体节奏」——写东西时嫌它晃，切安静；闲着想看它折腾，切活泼。
+  // 它跟「专注」不重复：专注是「接下来半小时别动」，这个是长期的性格设定。
+  temper: 'normal',
   wbCredits: null,         // WorkBuddy 积分：官方没有开放余额接口，读不到时由用户手填
   wbCreditsAt: 0,          // 手填时间
   petName: '小鲸鱼',
@@ -152,6 +156,8 @@ const DEFAULT_CONFIG = {
   metAt: 0,                // 第一次运行的时间戳：面板上「一起第 N 天」就靠它
   mini: false              // 再来一只（跟随的小鲸鱼）。默认关：第二只窗口是额外的内存开销
 }
+
+const TEMPER_KEYS = ['quiet', 'normal', 'lively']
 
 let config = { ...DEFAULT_CONFIG }
 
@@ -207,6 +213,15 @@ function loadConfig() {
       config.roam = true
       migrated = true
     }
+
+    // 常用动作砍了两项（stretch / supine）：旧配置里存着的话回退成 auto，
+    // 不然 UI 上「当前：」会显示成第一个选项，实际选的却是个不存在的动作
+    if (config.favAction && !FAV_KEYS.includes(config.favAction)) {
+      config.favAction = 'auto'
+      migrated = true
+    }
+    // 动静程度：老配置没有这个字段，默认正常；手改坏了也收回来
+    if (!TEMPER_KEYS.includes(config.temper)) { config.temper = 'normal'; if ('temper' in raw) migrated = true }
 
     // 「一起第 N 天」的起点：老配置里没这个字段，第一次读到就记下这次启动
     if (!Number(config.metAt)) { config.metAt = Date.now(); migrated = true }
@@ -1540,7 +1555,11 @@ function createWindow() {
           singleLockHeld: singleLockOk,
           focusExisting,
           relayoutNow,
-          crashInfo: () => ({ rebuilds: rebuildCount, crashes: crashTimes.length })
+          crashInfo: () => ({ rebuilds: rebuildCount, crashes: crashTimes.length }),
+          // 菜单结构要能断言：菜单是做减法的地方，改坏了不会报错、只会难用，
+          // 所以让它变成可测的（一级几项、有没有那三组、二级有没有膨胀）
+          trayMenu: () => buildTrayMenu(),
+          quickMenu: () => buildQuickMenu()
         }
       }).catch((e) => {
         console.error('自检异常:', e)
@@ -2378,17 +2397,20 @@ function sizeSubmenu() {
 // 「它经常做的那个动作」。auto 就是原来那套随机权重；选了别的，渲染层会把那个
 // 姿势的权重抬一档（FAV_WEIGHT），它大部分时候做这个，偶尔也做点别的。
 // 放在右键菜单而不是面板：面板展开后窗口已经很大，再加一行还要往上长一截。
+// 2026-11-29 砍掉两项，理由不是「不好看」而是「选了会像坏了」：
+//   · stretch（伸懒腰）本来只有 2 秒，当常用动作等于每隔几秒抽一下
+//   · supine（躺着）和 prone（趴着）在屏幕上就是一个姿势的两个说法
+// 砍了之后旧配置里存着的这两项要迁回 auto，否则会落进「列表里没有它」的空档。
 const FAV_LABELS = [
   ['auto', '自动（随它自己）'],
   ['stand', '站着'],
   ['crawl', '来回走'],
   ['prone', '趴着'],
-  ['supine', '躺着'],
   ['sleep', '睡觉'],
-  ['stretch', '伸懒腰'],
   ['work', '坐桌前（上班）'],
   ['back', '背过身去']
 ]
+const FAV_KEYS = FAV_LABELS.map(([k]) => k)
 
 function favLabelOf(v) {
   const hit = FAV_LABELS.find(([k]) => k === (v || 'auto'))
@@ -2449,6 +2471,9 @@ function buildQuickMenu() {
   const send = (ch, payload) => {
     if (win && !win.isDestroyed()) { try { win.webContents.send(ch, payload) } catch { /* 忽略 */ } }
   }
+  // 右键菜单是「随手点一下就关」的东西，越短越好。
+  // 这一版把 Agent 切换、台词语言、AI 开关都挪走了（托盘和面板里都有），
+  // 只留「此刻真的会想用的」：看数据、跟它说话、指挥动作、大小、再养一只、退出。
   return Menu.buildFromTemplate([
     { label: '看余额明细', click: () => send('ui:open-panel') },
     { label: '跟它说句话…', click: () => send('ui:open-chat') },
@@ -2467,44 +2492,15 @@ function buildQuickMenu() {
     // 常用动作：只调权重，不锁死。加在右键菜单里而不是面板里 ——
     // 面板一展开窗口就很大了，再加一行又要往上长一截，不值当。
     { label: '常用动作（当前：' + favLabelOf(config.favAction) + '）', submenu: favSubmenu() },
+    { label: '动静程度（当前 ' + temperLabel() + '）', submenu: temperSubmenu() },
+    { label: focusMenuLabel(), submenu: focusSubmenu() },
     // 多宠物同屏：第二只只会跟着做，不会自己乱跑
     { label: '再来一只（跟着它做）', type: 'checkbox', checked: !!config.mini, click: (item) => {
       updateConfig({ mini: item.checked })
       if (item.checked) openMini(); else closeMini()
     } },
-    { label: focusMenuLabel(), submenu: focusSubmenu() },
-    { type: 'separator' },
-    ...agentMenuItems(),
     { type: 'separator' },
     { label: '角色大小（当前 ' + Math.round(scaleFactor() * 100) + '%）', submenu: sizeSubmenu() },
-    { label: '让它在屏幕上走动', type: 'checkbox', checked: config.roam !== false, click: (i) => updateConfig({ roam: i.checked, roamSet: true }) },
-    { label: '台词语言', submenu: [
-      { label: '跟随系统', type: 'radio', checked: (config.lang || 'auto') === 'auto', click: () => updateConfig({ lang: 'auto' }) },
-      { label: '中文', type: 'radio', checked: config.lang === 'zh', click: () => updateConfig({ lang: 'zh' }) },
-      { label: 'English', type: 'radio', checked: config.lang === 'en', click: () => updateConfig({ lang: 'en' }) },
-      { label: '日本語', type: 'radio', checked: config.lang === 'ja', click: () => updateConfig({ lang: 'ja' }) }
-    ] },
-    // 唯一会花钱的开关：默认关，开着的时候每句话都是一次 API 调用
-    { label: '让它说话（每句都花钱）', type: 'checkbox', checked: !!config.ai, click: (item) => {
-      if (item.checked && !config.apiKey) {
-        item.checked = false
-        dialog.showMessageBox(win || undefined, {
-          type: 'info',
-          message: '需要先填 API Key',
-          detail: [
-            'DSH 的登录态只能查余额，不能调模型 —— 官方没开放用账号身份调用 /chat/completions，',
-            '所以这个功能只能用 API Key 付费，和 DSH 的钱包是分开的。',
-            '',
-            '面板里「API Key」那一行填自己的 sk- 开头的 key 就能开。',
-            '',
-            '开之前想清楚：这是这个程序唯一会花钱的功能。',
-            '关着的时候一句模型都不调，仍然是零 token。'
-          ].join('\n')
-        })
-        return
-      }
-      updateConfig({ ai: item.checked })
-    } },
     { label: '立即刷新', click: async () => {
       if (!win || win.isDestroyed()) return
       const snap = await getSnapshot()
@@ -2532,8 +2528,8 @@ function showHelp() {
       '按住身体 0.9 秒：趴下 / 起来',
       '拖动：拎着走，悬空超过 1 秒会挣扎、会抱怨',
       'Ctrl + 滚轮（在角色上）：直接缩放',
-      '右键角色：快捷菜单（让它做什么、大小、走动、开程序）',
-      '托盘右键：推理档位、提醒阈值、音效、开机自启',
+      '右键角色：快捷菜单（让它做什么、常用动作、动静程度、大小、走动）',
+      '托盘右键：分成「外观 / 行为 / 智能」三组，推理档位、提醒阈值、音效都在里面',
       '',
       '它会自己有事做：累了趴下、困了睡（冒 Zzz）、',
       '无聊了在桌面上侧身走来走去、偶尔伸个懒腰。',
@@ -2545,115 +2541,202 @@ function showHelp() {
       '智能：面板最下面「模型」那块可以填自己的 API Key，',
       '      打开「让它说话」后台词由模型现编（默认关闭，关着不花钱）。',
       '专注：右键「别乱跑」选 30 分 / 1 小时 / 2 小时，这段时间它站着不动，',
-      '      看余额、摸头、说话都照常；到点会说一句然后自己恢复。'
+      '      看余额、摸头、说话都照常；到点会说一句然后自己恢复。',
+      '动静：「安静」它就待得久、「活泼」就多爬两圈 —— 这是长期的性格，跟专注不冲突。',
+      '陪你：你在敲键盘它就坐到桌前一起干活；你走开 3 分半它自己去趴着，回来说一句。'
     ].join('\n')
   })
 }
 
 // ── 托盘 ────────────────────────────────────────────────────
+/**
+ * 托盘菜单：分四组，不再是一条十九项的长列表。
+ *
+ * 起因很实际：桌面托盘点开是一个纵向列表，项目一多就要滚轮找 —— 而托盘菜单
+ * 恰恰是「想快速点一下就关掉」的东西，滚轮找一次就烦一次。
+ * 分组的原则按「你要干什么」而不是按「代码里怎么实现」：
+ *   外观＝它长什么样｜行为＝它怎么动｜智能＝接的模型和 Agent｜其余＝开关和退出
+ * 一级保持 8 项，剩下的都进二级。
+ */
 function buildTrayMenu() {
   const s = readDshSettings()
   const effort = s.effort || '未知'
-  return Menu.buildFromTemplate([
-    ...agentMenuItems(),
-    { type: 'separator' },
-    {
-      label: 'DSH 推理档位（当前 ' + effort + '）',
-      submenu: ['low', 'medium', 'high'].map((lv) => ({
-        label: lv + (lv === effort ? '  ✓' : ''),
+
+  const appearance = {
+    label: '外观',
+    submenu: [
+      { label: '角色大小（当前 ' + Math.round(scaleFactor() * 100) + '%）', submenu: sizeSubmenu() },
+      { label: '换个样子…', click: () => { if (win && !win.isDestroyed()) { win.show(); win.webContents.send('ui:open-panel'); setTimeout(() => { if (win && !win.isDestroyed()) win.webContents.send('ui:open-skins') }, 600) } } },
+      {
+        label: '再来一只（跟着它做）',
+        type: 'checkbox',
+        checked: !!config.mini,
+        click: (item) => {
+          updateConfig({ mini: item.checked })
+          if (item.checked) openMini(); else closeMini()
+        }
+      },
+      {
+        label: '台词语言',
+        submenu: [
+          { label: '跟随系统', type: 'radio', checked: (config.lang || 'auto') === 'auto', click: () => updateConfig({ lang: 'auto' }) },
+          { label: '中文', type: 'radio', checked: config.lang === 'zh', click: () => updateConfig({ lang: 'zh' }) },
+          { label: 'English', type: 'radio', checked: config.lang === 'en', click: () => updateConfig({ lang: 'en' }) },
+          { label: '日本語', type: 'radio', checked: config.lang === 'ja', click: () => updateConfig({ lang: 'ja' }) }
+        ]
+      }
+    ]
+  }
+
+  const behavior = {
+    label: '行为',
+    submenu: [
+      { label: '动静程度（当前 ' + temperLabel() + '）', submenu: temperSubmenu() },
+      { label: focusMenuLabel(), submenu: focusSubmenu() },
+      { label: '常用动作（当前：' + favLabelOf(config.favAction) + '）', submenu: favSubmenu() },
+      { type: 'separator' },
+      { label: '提醒设置', submenu: remindSubmenu() }
+    ]
+  }
+
+  const smart = {
+    label: '智能',
+    submenu: [
+      // 唯一会花钱的开关：默认关，开着的时候每句话都是一次 API 调用
+      { label: '让它说话（每句都花钱）', type: 'checkbox', checked: !!config.ai, click: (item) => toggleAi(item) },
+      { type: 'separator' },
+      ...agentMenuItems(),
+      { type: 'separator' },
+      {
+        label: 'DSH 推理档位（当前 ' + effort + '）',
+        submenu: ['low', 'medium', 'high'].map((lv) => ({
+          label: lv + (lv === effort ? '  ✓' : ''),
+          click: () => {
+            const r = patchDshSettings({ effort: lv })
+            tray.setContextMenu(buildTrayMenu())
+            dialog.showMessageBox({
+              type: r.ok ? 'info' : 'error',
+              message: r.ok ? '已改为 ' + lv : '改失败',
+              detail: r.ok ? '重启 DeepSeek Harness 后生效。' : (r.error || '')
+            })
+          }
+        }))
+      },
+      {
+        label: '还原 DSH 原始配置',
         click: () => {
-          const r = patchDshSettings({ effort: lv })
+          const r = restoreBackup()
           tray.setContextMenu(buildTrayMenu())
           dialog.showMessageBox({
-            type: r.ok ? 'info' : 'error',
-            message: r.ok ? '已改为 ' + lv : '改失败',
-            detail: r.ok ? '重启 DeepSeek Harness 后生效。' : (r.error || '')
+            type: r.ok ? 'info' : 'warning',
+            message: r.ok ? '已还原' : '没还原',
+            detail: r.ok ? '已恢复成桌宠第一次改动前的配置，重启 DSH 生效。' : (r.error || '')
           })
         }
-      }))
-    },
-    {
-      label: '还原 DSH 原始配置',
-      click: () => {
-        const r = restoreBackup()
-        tray.setContextMenu(buildTrayMenu())
-        dialog.showMessageBox({
-          type: r.ok ? 'info' : 'warning',
-          message: r.ok ? '已还原' : '没还原',
-          detail: r.ok ? '已恢复成桌宠第一次改动前的配置，重启 DSH 生效。' : (r.error || '')
-        })
       }
-    },
-    {
-      label: '角色大小（当前 ' + Math.round(scaleFactor() * 100) + '%）',
-      submenu: sizeSubmenu()
-    },
-    {
-      label: '让它自己在屏幕上走动',
-      type: 'checkbox',
-      checked: config.roam !== false,
-      click: (item) => updateConfig({ roam: item.checked, roamSet: true })
-    },
-    { label: focusMenuLabel(), submenu: focusSubmenu() },
-    {
-      label: '提醒设置',
-      submenu: [
-        {
-          label: '余额低于（当前 ¥' + config.lowBalanceWarn + '）',
-          submenu: [0.5, 1, 2, 5, 10].map((v) => ({
-            label: '¥' + v + (config.lowBalanceWarn === v ? '   ✓' : ''),
-            click: () => updateConfig({ lowBalanceWarn: v })
-          }))
-        },
-        {
-          label: '每日预算（当前 ¥' + config.dailyBudget + '）',
-          submenu: [1, 2, 5, 10, 20, 50].map((v) => ({
-            label: '¥' + v + (config.dailyBudget === v ? '   ✓' : ''),
-            click: () => updateConfig({ dailyBudget: v })
-          }))
-        },
-        { type: 'separator' },
-        {
-          label: '音效',
-          type: 'checkbox',
-          checked: !!config.sound,
-          click: (item) => updateConfig({ sound: item.checked })
-        },
-        {
-          label: '随机台词',
-          type: 'checkbox',
-          checked: !!config.say,
-          click: (item) => updateConfig({ say: item.checked })
-        },
-        {
-          label: '到点提个醒（坐久了 / 22 点小结）',
-          type: 'checkbox',
-          checked: config.remind !== false,
-          click: (item) => updateConfig({ remind: item.checked })
-        },
-        {
-          label: '坐多久提醒一次（当前 ' + (config.remindEvery || 50) + ' 分钟）',
-          submenu: [30, 50, 90, 120].map((v) => ({
-            label: v + ' 分钟' + ((config.remindEvery || 50) === v ? '   ✓' : ''),
-            click: () => updateConfig({ remindEvery: v })
-          }))
-        }
-      ]
-    },
+    ]
+  }
+
+  return Menu.buildFromTemplate([
+    { label: '看余额明细', click: () => { if (win && !win.isDestroyed()) { win.show(); win.webContents.send('ui:open-panel') } } },
+    { label: '跟它说句话…', click: () => { if (win && !win.isDestroyed()) { win.show(); win.webContents.send('ui:open-chat') } } },
+    { type: 'separator' },
+    appearance,
+    behavior,
+    smart,
+    { type: 'separator' },
     {
       label: '开机自动启动',
       type: 'checkbox',
       checked: isAutoLaunchOn(),
       click: (item) => { setAutoLaunch(item.checked) }
     },
-    { type: 'separator' },
-    {
-      label: '操作说明',
-      click: () => showHelp()
-    },
+    { label: '操作说明', click: () => showHelp() },
     { label: '显示/隐藏桌宠', click: () => { if (win) win.isVisible() ? win.hide() : win.show() } },
     { label: '退出', click: () => { app.isQuitting = true; app.quit() } }
   ])
+}
+
+/** 「让它说话」的开关逻辑：托盘和右键菜单共用一份，免得两处行为不一样 */
+function toggleAi(item) {
+  if (item.checked && !config.apiKey) {
+    item.checked = false
+    dialog.showMessageBox(win || undefined, {
+      type: 'info',
+      message: '需要先填 API Key',
+      detail: [
+        'DSH 的登录态只能查余额，不能调模型 —— 官方没开放用账号身份调用 /chat/completions，',
+        '所以这个功能只能用 API Key 付费，和 DSH 的钱包是分开的。',
+        '',
+        '面板里「API Key」那一行填自己的 sk- 开头的 key 就能开。',
+        '',
+        '开之前想清楚：这是这个程序唯一会花钱的功能。',
+        '关着的时候一句模型都不调，仍然是零 token。'
+      ].join('\n')
+    })
+    return
+  }
+  updateConfig({ ai: item.checked })
+}
+
+/** 提醒设置：余额线 / 每日预算 / 音效 / 台词 / 到点提醒 / 提醒间隔 */
+function remindSubmenu() {
+  return [
+    {
+      label: '余额低于（当前 ¥' + config.lowBalanceWarn + '）',
+      submenu: [0.5, 1, 2, 5, 10].map((v) => ({
+        label: '¥' + v + (config.lowBalanceWarn === v ? '   ✓' : ''),
+        click: () => updateConfig({ lowBalanceWarn: v })
+      }))
+    },
+    {
+      label: '每日预算（当前 ¥' + config.dailyBudget + '）',
+      submenu: [1, 2, 5, 10, 20, 50].map((v) => ({
+        label: '¥' + v + (config.dailyBudget === v ? '   ✓' : ''),
+        click: () => updateConfig({ dailyBudget: v })
+      }))
+    },
+    { type: 'separator' },
+    { label: '音效', type: 'checkbox', checked: !!config.sound, click: (item) => updateConfig({ sound: item.checked }) },
+    { label: '随机台词', type: 'checkbox', checked: !!config.say, click: (item) => updateConfig({ say: item.checked }) },
+    { label: '到点提个醒（坐久了 / 22 点小结）', type: 'checkbox', checked: config.remind !== false, click: (item) => updateConfig({ remind: item.checked }) },
+    {
+      label: '坐多久提醒一次（当前 ' + (config.remindEvery || 50) + ' 分钟）',
+      submenu: [30, 50, 90, 120].map((v) => ({
+        label: v + ' 分钟' + ((config.remindEvery || 50) === v ? '   ✓' : ''),
+        click: () => updateConfig({ remindEvery: v })
+      }))
+    }
+  ]
+}
+
+/** 动静程度的三档（quiet / normal / lively） */
+const TEMPER_LABELS = [
+  ['quiet', '安静（少动，待得久）'],
+  ['normal', '正常'],
+  ['lively', '活泼（多爬，换得勤）']
+]
+function temperLabel() {
+  const hit = TEMPER_LABELS.find(([k]) => k === (config.temper || 'normal'))
+  return hit ? hit[1] : TEMPER_LABELS[1][1]
+}
+function temperSubmenu() {
+  const cur = config.temper || 'normal'
+  const items = TEMPER_LABELS.map(([v, label]) => ({
+    label,
+    type: 'radio',
+    checked: cur === v,
+    click: () => updateConfig({ temper: v })
+  }))
+  // 「动不动」和「动多少」是同一件事的两端，放在一组里比拆到两个地方找更顺
+  items.push({ type: 'separator' })
+  items.push({
+    label: '允许自己在屏幕上走动',
+    type: 'checkbox',
+    checked: config.roam !== false,
+    click: (item) => updateConfig({ roam: item.checked, roamSet: true })
+  })
+  return items
 }
 
 function createTray() {

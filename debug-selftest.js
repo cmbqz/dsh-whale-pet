@@ -1639,6 +1639,60 @@ module.exports = async function runSelfTest(win, ctx) {
       comeBack.spoke === true && comeBack.stillSame === true,
       '说话=' + comeBack.spoke + ' 内容「' + String(comeBack.text || '').slice(0, 14) + '」 不重复=' + comeBack.stillSame)
 
+    // ── 26. 减法：动静三档 / 常用动作去重 / 菜单归并 ──────
+    const temperProbe = await exec(`(() => {
+      const out = {}
+      window.__petTemperSet('normal'); out.normal = window.__petTemper()
+      window.__petTemperSet('quiet');  out.quiet = window.__petTemper()
+      window.__petTemperSet('lively'); out.lively = window.__petTemper()
+      window.__petTemperSet('normal')
+      return out
+    })()`)
+    push('动静三档真的改了节奏（安静待得久、活泼爬得多）',
+      temperProbe.quiet.dwell > temperProbe.normal.dwell &&
+      temperProbe.quiet.crawlWeight < temperProbe.normal.crawlWeight &&
+      temperProbe.lively.dwell < temperProbe.normal.dwell &&
+      temperProbe.lively.crawlWeight > temperProbe.normal.crawlWeight,
+      '停留系数 安静' + temperProbe.quiet.dwell + ' / 正常' + temperProbe.normal.dwell +
+      ' / 活泼' + temperProbe.lively.dwell + '；爬行权重 安静' + temperProbe.quiet.crawlWeight +
+      ' / 正常' + temperProbe.normal.crawlWeight + ' / 活泼' + temperProbe.lively.crawlWeight)
+
+    // 砍掉的两个动作：还能当「一次性动作」，但不能再被选成「常用动作」
+    const favCut = await exec(`(() => {
+      const peek = (v) => window.__petFavPeek(v, 'stand').fav
+      return { stretch: peek('stretch'), supine: peek('supine'), prone: peek('prone') }
+    })()`)
+    push('伸懒腰 / 躺着 不能再当常用动作（避免「选了会抽一下」），趴着照旧',
+      favCut.stretch === 'auto' && favCut.supine === 'auto' && favCut.prone === 'prone',
+      '伸懒腰→' + favCut.stretch + ' 躺着→' + favCut.supine + ' 趴着→' + favCut.prone)
+
+    // 菜单归并：一级不再是一条长列表，三组都在
+    const menuShape = (() => {
+      const t = ctx.env.trayMenu()
+      const q = ctx.env.quickMenu()
+      const top = t.items.filter((i) => i.type !== 'separator')
+      const labels = top.map((i) => i.label || '')
+      const subs = t.items.filter((i) => i.submenu).map((i) => ({
+        label: i.label, n: i.submenu.items.length
+      }))
+      return {
+        topCount: top.length,
+        groups: ['外观', '行为', '智能'].filter((g) => labels.includes(g)),
+        subs,
+        quickCount: q.items.filter((i) => i.type !== 'separator').length
+      }
+    })()
+    push('托盘菜单归并成「外观 / 行为 / 智能」三组，一级不再超 9 项',
+      menuShape.groups.length === 3 && menuShape.topCount <= 9,
+      '一级 ' + menuShape.topCount + ' 项，分组 ' + menuShape.groups.join('、') +
+      '；二级：' + menuShape.subs.map((x) => x.label + '(' + x.n + ')').join(' '))
+    push('右键菜单也收短了（≤12 项，不再要塞十几条）',
+      menuShape.quickCount <= 12,
+      '右键一级 ' + menuShape.quickCount + ' 项')
+    push('每个二级菜单自己也不膨胀（≤8 项，不用在里面再滚）',
+      menuShape.subs.every((x) => x.n <= 8),
+      menuShape.subs.map((x) => x.label + '=' + x.n).join(' '))
+
     // ── 24. 稳定性四修 ───────────────────────────────────
     // ① 单实例：不只看代码，真拉起第二个进程去抢锁，它必须抢不到
     const probeFile = path.join(require('node:os').tmpdir(), 'pet-lock-probe-' + process.pid + '.txt')

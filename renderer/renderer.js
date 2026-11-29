@@ -1255,14 +1255,34 @@ function workUrge() {
 }
 
 /** 用户选的「常用动作」。auto / stand / crawl / prone / supine / sleep / stretch / work */
+// 能当「常用动作」的姿势。注意它比 POSES 小：stretch / supine 这两个
+// 动作本身还在（它自己想起来会伸懒腰、会躺平），只是不该被选成「一直做」——
+// 伸懒腰只有 2 秒，选它等于每隔几秒抽一下；supine 和 prone 在屏幕上是同一个意思。
+// 主进程存盘那边也有一份同样的白名单（FAV_LABELS），两处都挡，改一边漏一边就不会出事。
+const FAV_OK = ['stand', 'crawl', 'prone', 'sleep', 'work', 'back']
 function favAction() {
   const v = cfg && cfg.favAction
-  return (v && v !== 'auto' && POSES[v]) ? v : 'auto'
+  return (v && FAV_OK.includes(v) && POSES[v]) ? v : 'auto'
 }
 
 /** 常用动作的权重：比别的动作高一档，大部分时候会挑中它，但不是每回都挑
  *  （真锁成单曲循环就成机器了，「经常」比「永远」耐看） */
 const FAV_WEIGHT = 6
+
+/**
+ * 动静程度：一档管整体节奏。
+ * 只调两个数——每个姿势停多久、爬行的权重——不「关掉某个动作」。
+ * 关动作看起来像坏了（它突然不会爬了），调快慢才像性格。
+ */
+const TEMPER = {
+  quiet:  { dwell: 1.55, crawl: 0.35 },
+  normal: { dwell: 1,    crawl: 1 },
+  lively: { dwell: 0.7,  crawl: 1.9 }
+}
+function temperOf() {
+  const v = cfg && cfg.temper
+  return TEMPER[v] ? v : 'normal'
+}
 
 /** 出下一个姿势时的候选表：高峰时段给站姿多开一个「去上班」的出口，
  *  再把「常用动作」抬一档权重 */
@@ -1270,6 +1290,9 @@ function nextOptions(state) {
   const b = BEHAVIOR[state]
   if (!b) return [['stand', 1]]
   let pairs = b.next.slice()          // slice：不能把偏好写回 BEHAVIOR 里
+  // 动静程度：安静档少爬，活泼档多爬（其余动作不动，免得整体比例全乱）
+  const tp = TEMPER[temperOf()]
+  if (tp.crawl !== 1) pairs = pairs.map(([n, w]) => [n, n === 'crawl' ? w * tp.crawl : w])
   const urge = workUrge()
   if (urge > 0 && state === 'stand') pairs.push(['work', urge])
   // 闷久了会背过身去（不理你）。权重压得低：多数时候它还是愿意面对你，
@@ -1551,7 +1574,7 @@ function scheduleNext() {
     next = fatigueBiasedNext(next)
     // 在屏幕上走太远会跑出视野，隔一段时间自己走回来
     enterState(next, true)
-  }, (lo + Math.random() * (hi - lo)) * 1000)
+  }, (lo + Math.random() * (hi - lo)) * 1000 * TEMPER[temperOf()].dwell)
 }
 
 /** 开始走动：置 walking，同时记下「这趟走动的租约什么时候到期」 */
@@ -4028,6 +4051,16 @@ window.__petFavPeek = (v, state) => {
 // 自检用：只在内存里钉住当前的常用动作（不写盘），让「谷时不该有上班欲望」
 // 这类断言不会因为用户自己把常用动作设成了「坐桌前」而变红
 window.__petFavSet = (v) => { cfg = { ...cfg, favAction: v || 'auto' }; return favAction() }
+// 自检用：读当前的动静档，以及它实际算出来的停留系数 / 爬行权重
+window.__petTemper = () => {
+  const name = temperOf()
+  const tp = TEMPER[name]
+  const pairs = nextOptions('stand')
+  const hit = pairs.find(([n]) => n === 'crawl')
+  return { name, dwell: tp.dwell, crawl: tp.crawl, crawlWeight: hit ? hit[1] : 0 }
+}
+// 自检用：只在内存里钉住档位（不写盘）
+window.__petTemperSet = (v) => { cfg = { ...cfg, temper: v || 'normal' }; return temperOf() }
 // 自检要看情绪存档能不能往返，以及离线衰减算得对不对
 window.__petMoodSet = (m) => {
   mood.pet = Number(m && m.pet) || 0
