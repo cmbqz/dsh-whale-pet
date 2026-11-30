@@ -1392,6 +1392,35 @@ module.exports = async function runSelfTest(win, ctx) {
     push('改回「自动」→ 配置记成 auto，姿势交还给它自己',
       favNow.backTo === 'auto', 'favAction=' + favNow.backTo)
 
+    // ── 18c. 谷时数据到达，不能把你手选的「上班」踢回站姿（1.25.0）──────
+    // 真实踩到：面板每推一次快照，render() 里只认 peak，谷时立刻 stand ——
+    // 结果它嘴上说「你在忙，我也干活」，屏幕上却站着，桌子根本没机会出现。
+    const deskStay = await exec(`(async () => {
+      const w = (ms) => new Promise((r) => setTimeout(r, ms))
+      const orig = await window.pet.getConfig()
+      const out = {}
+      try {
+        window.__petQuiet(true)
+        await window.pet.setConfig({ favAction: 'work' })
+        await w(500)
+        out.before = window.__petSkin().clip
+        const snap = window.__petSnap() || {}
+        window.render({ ...snap, peak: false, valleyKind: 'lunch', shiftStart: 0, shiftEnd: 0 })
+        await w(500)
+        out.after = window.__petSkin().clip
+        out.urge = window.__petWork().urge
+      } finally {
+        await window.pet.setConfig({ favAction: orig.favAction || 'auto' })
+        window.__petSetState('stand')
+        window.__petQuiet(false)
+        await w(250)
+      }
+      return out
+    })()`)
+    push('谷时快照推过来，也不会把你手选的「上班」踢回站姿（桌子要稳住）',
+      deskStay.before === 'work' && deskStay.after === 'work' && deskStay.urge === 7,
+      '谷时快照前=' + deskStay.before + ' 之后=' + deskStay.after + ' urge=' + deskStay.urge)
+
     // ── 20. 智能：换接口 / 换模型 / 试一下（1.16.0）───────────────
     // 这一段全是「配置层」的确定性断言，不发外网请求，跑多快都稳。
     const aiCfg = await exec(`(async () => {

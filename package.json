@@ -1,8 +1,8 @@
 {
   "name": "dsh-whale-pet",
   "productName": "DSH鲸鱼桌宠",
-  "version": "1.24.0",
-  "description": "DSH 鲸鱼桌宠：常驻桌面显示余额/积分，可连多个 Agent；侧身走动帧、背面立绘、贴边探头、部位触摸、情绪层、中/英/日台词、换皮套、对话、多宠物同屏且第二只能单独摸、可以真的扔出去，默认零 token",
+  "version": "1.25.0",
+  "description": "DSH 鲸鱼桌宠：常驻桌面显示余额/积分，可连多个 Agent；侧身走动帧、背面立绘、贴边探头、部位触摸、情绪层、中/英/日台词、换皮套、对话、多宠物同屏且第二只能单独摸、可以真的扔出去、上班坐得住不被谷时踢回，默认零 token",
   "main": "main.js",
   "scripts": {
     "start": "electron .",

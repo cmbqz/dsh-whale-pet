@@ -2654,7 +2654,14 @@ function favSubmenu() {
     label,
     type: 'radio',
     checked: cur === v,
-    click: () => updateConfig({ favAction: v })
+    click: () => {
+      updateConfig({ favAction: v })
+      // 点的是已经打勾的那一项：配置没变，渲染层收不到 onConfig，会像点了没反应。
+      // 这里补一条明确指令 —— 尤其「坐桌前（上班）」常被这么点（想让它现在就坐下）。
+      if (cur === v && win && !win.isDestroyed()) {
+        try { win.webContents.send('ui:do', v) } catch { /* 忽略 */ }
+      }
+    }
   }))
   items.push({ type: 'separator' })
   // 选了同一个（radio 已经打勾）时配置没变，不会触发「换姿势」——

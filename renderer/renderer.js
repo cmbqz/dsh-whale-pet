@@ -2369,8 +2369,14 @@ function render(data) {
     shift.end = Number(data.shiftEnd) || 0
     shift.valleyKind = data.valleyKind || null
     paintWorkBar(true)
-    // 谷时它不该坐在桌前：万一上个数据点时还在上班，这里立刻收掉
-    if (!data.peak && curState === 'work') enterState('stand', false)
+    // 谷时它不该坐在桌前：万一上个数据点时还在上班，这里立刻收掉。
+    //
+    // 但「该不该上班」只有 workUrge() 那一处算得准（峰时 / 你手选的上班 /
+    // 你在敲键盘陪办公，三条都在里面）。以前这里只认 peak，于是：
+    //   谷时你正忙着 → workUrge 让它坐下陪你 → 这句立刻把它踢回站姿
+    //   → 屏幕上站着，嘴里还在说「你在忙，我也干活」，桌子压根没机会留下。
+    // 所以收不收，交给 workUrge 判：它说不用上班才收。
+    if (curState === 'work' && workUrge() === 0) enterState('stand', false)
   }
 
   // 上一轮消耗：金额 + token 量，这是建立成本直觉最有用的一条
@@ -4025,6 +4031,9 @@ window.__petWork = () => ({
   bottom: workBar.style.bottom,
   showLeft: Math.max(0, Math.round((barShowUntil - Date.now()) / 100) / 10)
 })
+// 自检要能「原地重放一条快照」，验「谷时数据到达会不会踢掉上班」——
+// 拿真实那条快照改两个字段最稳，手搓一个半成品容易在 render 里撞空
+window.__petSnap = () => (lastSnapshot ? { ...lastSnapshot } : null)
 window.__petSetPeak = (v) => {
   if (!lastSnapshot) lastSnapshot = { peak: !!v }
   else lastSnapshot.peak = !!v
