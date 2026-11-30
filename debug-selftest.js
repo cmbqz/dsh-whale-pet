@@ -1005,18 +1005,24 @@ module.exports = async function runSelfTest(win, ctx) {
       window.__petSetState('stand')
       await w(120)
       // 它真的会在桌面上走——测到一半窗口被挪走，光标相对位置就全错了
-      // （表现是两个方向都只剩零点几度）。所以每次量完都核对「它没动」，
-      // 动了就重来一遍，最多三次。
+      // （表现是两个方向都只剩零点几度）。所以每轮先叫停走动，再核对
+      // 「它没动 + 方向确实对」，不对就重来，最多五次。
       const turn = async (sign) => {
-        for (let i = 0; i < 3; i++) {
+        let last = 0
+        for (let i = 0; i < 5; i++) {
+          try { window.pet.walkStop() } catch { /* 老版本没有这条 */ }
+          window.__petSetState('stand')
+          await w(160)
           const c0 = window.__petCenter()
           window.__petCursor(c0.x + sign * 380, c0.y)
-          await w(650)
+          await w(700)
           const c1 = window.__petCenter()
           const g = window.__petGaze()
-          if (Math.abs(c1.x - c0.x) < 40 && Math.abs(c1.y - c0.y) < 40) return g.ry
+          last = g.ry
+          const still = Math.abs(c1.x - c0.x) < 40 && Math.abs(c1.y - c0.y) < 40
+          if (still && g.ry * sign > 2) return g.ry
         }
-        return window.__petGaze().ry
+        return last
       }
       const left = await turn(-1)
       const right = await turn(1)
@@ -1579,6 +1585,10 @@ module.exports = async function runSelfTest(win, ctx) {
       const orig = await window.pet.getConfig()
       const out = {}
       try {
+        // 先明确设成「今天」再读，不能靠配置里碰巧是今天：
+        // 装到别人机器上 metAt 是几天前，这条会莫名其妙红（真实踩到过）
+        await window.pet.setConfig({ metAt: Date.now() })
+        await w(350)
         out.today = window.__petDays()
         await window.pet.setConfig({ metAt: Date.now() - 86400000 * 4 })   // 四天前 → 第 5 天
         await w(350)
